@@ -5,7 +5,7 @@
 only a subset of its experts is resident on the GPU. This flake packages it for NixOS - the HIP
 engine, the quantized weights, the MTP draft head, the image encoder, and a service unit.
 
-Everything is pinned: the engine to the commit `6efa9db` of the fork, the weights to the Hugging Face
+Everything is pinned: the engine to the commit `5a20af8` of the fork, the weights to the Hugging Face
 revision `372fe3a4`, the image encoder to `ed59f92`, each file with its own hash. Nothing is downloaded
 at build time except those pinned files, and the compile itself needs no network.
 
@@ -14,7 +14,7 @@ at build time except those pinned files, and the compile itself needs no network
 | | Minimum |
 |---|---|
 | GPU | RDNA3 with 20 GB+ of VRAM, offline (upstream measures gfx1100, the RX 7900 XT/XTX), a gfx1151 APU, or RDNA4 (upstream's installer takes it, one user reports it working, unmeasured) |
-| RAM | 16 GB is upstream's floor now (generation stays close, new long prompts are read again from disk); 32 GB or more is the comfortable line, 64 GB or more on a gfx1151 APU, whose GPU memory is system memory |
+| RAM | 16 GB is upstream's floor now (~49 t/s there, ~88 at 32 GB; experts the host cannot hold are read again from disk); 32 GB or more is the comfortable line, 64 GB or more on a gfx1151 APU, whose GPU memory is system memory |
 | Disk | ~98 GiB: the 89 GiB of weights plus the build |
 
 `hipArchs` below decides which cards the compiled engine runs on. Upstream builds and measures
@@ -39,6 +39,14 @@ Two things matter on a gfx1151 APU:
 
 The IQ3_KS quant holds a 262144-token context; above that its dequant scales overflow. The MTP draft
 head proposes two tokens per step.
+
+The engine holds the experts that do not fit in VRAM in memory of its own, not in the page cache: when
+they all fit the free RAM they are read once with O_DIRECT into anonymous memory and registered with
+KFD, otherwise an arena of registered slots as large as the RAM allows, filled from the shipped ranking
+and kept by LRU. It takes whatever is free when it starts less a 4 GiB margin (a cgroup's `memory.max`
+counts as free, so a unit's `MemoryMax=` bounds it). Two cards of one model are run as pipeline stages
+by default, which upstream has measured on NVIDIA only - `env.LLAMA_STAGES = "0";` puts them back on
+the shared-experts path.
 
 ## Packages
 
@@ -184,6 +192,8 @@ services.avalon = {
     AMD_P2U_WAIT_ENABLE = "1";
     HIPBLASLT_HEURISTICS_CACHE_CAPACITY = "3000";
     LLAMA_QSA_TILES = "0";   # back to the per-slice QSA attention of the older engine
+    GGML_CUDA_MOE_ARENA_MB = "16384";   # size the experts' RAM arena; auto (default) takes what is free
+    LLAMA_STAGES = "0";      # two cards share the experts instead of running as stages
   };
 };
 ```

@@ -6,10 +6,15 @@
 #   services.avalon.launchBlocking = true;      # needed for correct output on that integrated RDNA3.5
 #   services.avalon.vision.enable = true;       # images as well as text, with the shared Flash-Next projector
 #
-# The model is ~89 GiB of mmap'd GGUF, so the host wants 32 GB or more of RAM - upstream runs with 16,
-# reading the experts that do not fit again from the disk - and the card RDNA3 or RDNA4 with 20 GB or
-# more of VRAM. On a gfx1151 APU that VRAM is system memory mapped through the GTT (about half
-# of RAM by default), so such a host wants 64 GB of RAM or more.
+# The model is ~89 GiB of GGUF. The engine keeps the experts that do not fit in VRAM in memory of its
+# own - registered in place, or in an arena, read from the file with O_DIRECT rather than through the
+# page cache - and takes what is free when it starts less a 4 GiB margin (a cgroup's memory.max counts
+# as free, so a unit with MemoryMax= bounds it). The host therefore wants 32 GB or more of RAM -
+# upstream runs with 16, reading the experts that do not fit again from the disk - and the card RDNA3
+# or RDNA4 with 20 GB or more of VRAM. On a gfx1151 APU that VRAM is system memory mapped through the
+# GTT (about half of RAM by default), so such a host wants 64 GB of RAM or more. Two cards of one
+# model are run as pipeline stages by default, which upstream has measured on NVIDIA only:
+# `env.LLAMA_STAGES = "0";` puts them back on the shared-experts path.
 {
   config,
   lib,
@@ -211,8 +216,12 @@ in
       example = {
         AMD_P2U_WAIT_ENABLE = "1";
         HIPBLASLT_HEURISTICS_CACHE_CAPACITY = "3000";
+        GGML_CUDA_MOE_ARENA_MB = "16384";
       };
-      description = "Process environment for the unit, for the engine's tuning switches";
+      description =
+        "Process environment for the unit, for the engine's tuning switches. "
+        + "GGML_CUDA_MOE_ARENA_MB sizes the experts' RAM arena (auto: whatever is free at start), "
+        + "LLAMA_STAGES = 0 runs two cards on the shared-experts path instead of as pipeline stages";
     };
 
     openFirewall = lib.mkOption {
