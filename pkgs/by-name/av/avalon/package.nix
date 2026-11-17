@@ -35,8 +35,9 @@ let
     optionals
     ;
 
-  # The repository has no tags: pinned to the commit of 2026-11-09, whose CMakeLists.txt reports
-  # 0.8.0-dev. A bump means re-pinning the unpacked archive's hash.
+  # The repository's two tags (main-b11524, main-b11532) point at commits of October, well behind main,
+  # so the pin stays a commit: the head of main on 2026-11-16, whose CMakeLists.txt reports 0.8.0-dev.
+  # A bump means re-pinning the unpacked archive's hash.
   version = "0.8.0-dev";
 in
 
@@ -47,8 +48,8 @@ stdenv.mkDerivation (finalAttrs: {
   src = fetchFromGitHub {
     owner = "freriadoc";
     repo = "Avalon";
-    rev = "5a20af8f36de9584affcccc9054a0fc584d68673";
-    hash = "sha256-5HCc2ipW1/zExbRoD4JUrDnP1qiM4/X6CFGidwH2B6Y=";
+    rev = "762a3dae8d78ff18acb38e351dfa940328485fd8";
+    hash = "sha256-6Qw9UBadl+aHbzDmzGoBFhX+VpcIGaiqL/r2yuBiMKs=";
   };
 
   nativeBuildInputs = [

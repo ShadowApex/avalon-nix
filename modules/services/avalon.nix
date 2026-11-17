@@ -8,8 +8,11 @@
 #
 # The model is ~89 GiB of GGUF. The engine keeps the experts that do not fit in VRAM in memory of its
 # own - registered in place, or in an arena, read from the file with O_DIRECT rather than through the
-# page cache - and takes what is free when it starts less a 4 GiB margin (a cgroup's memory.max counts
-# as free, so a unit with MemoryMax= bounds it). The host therefore wants 32 GB or more of RAM -
+# page cache - and takes the RAM free when it starts less a margin (GGML_CUDA_MOE_ARENA_MARGIN_MB,
+# 4 GiB; services.avalon.arenaMarginMb). A cgroup's memory.max counts as free, so a unit with
+# MemoryMax= bounds it, and what matters is free at that moment rather than installed: the 49.7 GiB of
+# experts sit in place on a 64 GB host that starts nearly empty, and an arena of ~46 GiB of them on the
+# same host with a desktop session running. The host therefore wants 32 GB or more of RAM -
 # upstream runs with 16, reading the experts that do not fit again from the disk - and the card RDNA3
 # or RDNA4 with 20 GB or more of VRAM. On a gfx1151 APU that VRAM is system memory mapped through the
 # GTT (about half of RAM by default), so such a host wants 64 GB of RAM or more. Two cards of one
@@ -81,16 +84,32 @@ in
         above that its dequant scales overflow";
     };
 
+    arenaMarginMb = lib.mkOption {
+      type = lib.types.nullOr lib.types.int;
+      default = null;
+      example = 8192;
+      description = "RAM the engine leaves free when it sizes the experts' memory at start, in MiB
+        ({env}`GGML_CUDA_MOE_ARENA_MARGIN_MB`; null leaves the engine's own 4096). It is not the installed
+        RAM that decides how much the engine takes but the RAM free at that moment, so a host that runs
+        other programs beside the server - or one that slows down after a long session, because what the
+        engine registered is never given back - wants a larger margin";
+    };
+
     batchSize = lib.mkOption {
       type = lib.types.int;
-      default = 9536;
-      description = "Logical batch size (-b)";
+      default = 32768;
+      description = "Logical batch size (-b), a ceiling like {option}`services.avalon.unifiedBatchSize`";
     };
 
     unifiedBatchSize = lib.mkOption {
       type = lib.types.int;
-      default = 9536;
-      description = "Unified batch size (-ub), the batch the unified KV cache works in";
+      default = 32768;
+      description = "Unified batch size (-ub), the batch the unified KV cache works in. With -b it is
+        what upstream runs now, and a ceiling rather than a promise: each prompt takes the largest ubatch
+        the expert cache can lend VRAM for (about 20,500 tokens with 4 GiB less VRAM, 4,800 with 8 GiB),
+        which upstream measures 11-20% faster prefill than 9536 on the RX 7900 XT. A card that can lend
+        little VRAM gets a small ubatch on its own, so these want lowering only to cap what a prompt
+        may ask for";
     };
 
     draftBatchSize = lib.mkOption {
@@ -217,10 +236,13 @@ in
         AMD_P2U_WAIT_ENABLE = "1";
         HIPBLASLT_HEURISTICS_CACHE_CAPACITY = "3000";
         GGML_CUDA_MOE_ARENA_MB = "16384";
+        GGML_CUDA_MOE_ARENA_MARGIN_MB = "8192";
       };
       description =
         "Process environment for the unit, for the engine's tuning switches. "
         + "GGML_CUDA_MOE_ARENA_MB sizes the experts' RAM arena (auto: whatever is free at start), "
+        + "GGML_CUDA_MOE_ARENA_MARGIN_MB is the free-RAM margin of that choice "
+        + "({option}`services.avalon.arenaMarginMb` sets it), "
         + "LLAMA_STAGES = 0 runs two cards on the shared-experts path instead of as pipeline stages";
     };
 
@@ -314,6 +336,9 @@ in
         Environment = lib.mapAttrsToList (name: value: "${name}=${value}") (
           lib.optionalAttrs cfg.launchBlocking {
             HIP_LAUNCH_BLOCKING = "1";
+          }
+          // lib.optionalAttrs (cfg.arenaMarginMb != null) {
+            GGML_CUDA_MOE_ARENA_MARGIN_MB = toString cfg.arenaMarginMb;
           }
           // cfg.env
         );

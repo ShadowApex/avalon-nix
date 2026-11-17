@@ -5,7 +5,7 @@
 only a subset of its experts is resident on the GPU. This flake packages it for NixOS - the HIP
 engine, the quantized weights, the MTP draft head, the image encoder, and a service unit.
 
-Everything is pinned: the engine to the commit `5a20af8` of the fork, the weights to the Hugging Face
+Everything is pinned: the engine to the commit `762a3da` of the fork, the weights to the Hugging Face
 revision `372fe3a4`, the image encoder to `ed59f92`, each file with its own hash. Nothing is downloaded
 at build time except those pinned files, and the compile itself needs no network.
 
@@ -43,10 +43,13 @@ head proposes two tokens per step.
 The engine holds the experts that do not fit in VRAM in memory of its own, not in the page cache: when
 they all fit the free RAM they are read once with O_DIRECT into anonymous memory and registered with
 KFD, otherwise an arena of registered slots as large as the RAM allows, filled from the shipped ranking
-and kept by LRU. It takes whatever is free when it starts less a 4 GiB margin (a cgroup's `memory.max`
-counts as free, so a unit's `MemoryMax=` bounds it). Two cards of one model are run as pipeline stages
-by default, which upstream has measured on NVIDIA only - `env.LLAMA_STAGES = "0";` puts them back on
-the shared-experts path.
+and kept by LRU. It takes the RAM free when it starts less a margin (`GGML_CUDA_MOE_ARENA_MARGIN_MB`,
+4 GiB, `services.avalon.arenaMarginMb`), and free at that moment is what decides, not the installed
+size: the 49.7 GiB of experts sit in place on a 64 GB host that starts nearly empty, while the same host
+with a desktop session running (~51 GiB free) gets an arena of ~46 GiB of them instead. A cgroup's
+`memory.max` counts as free, so a unit's `MemoryMax=` bounds it. Two cards of one model are run as
+pipeline stages by default, which upstream has measured on NVIDIA only - `env.LLAMA_STAGES = "0";` puts
+them back on the shared-experts path.
 
 ## Packages
 
@@ -86,12 +89,16 @@ reproduction is:
 $ nix run .#avalon -- --help                    # the server binary on its own
 $ nix shell .#avalon .#avalon-model --command llama-server \
     -m ./result/Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
-    -c 262144 -b 9536 -ub 9536 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
+    -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
     -md ./result/MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
     --spec-type draft-mtp --spec-draft-n-max 2 \
     -ubd 256 -ctkd q8_0 -ctvd q8_0 \
     --host 127.0.0.1 --port 8080
 ```
+
+`-b`/`-ub 32768` is a ceiling, not a promise: each prompt runs in the largest ubatch the expert cache can
+lend VRAM for (about 20,500 tokens with 4 GiB less VRAM, 4,800 with 8 GiB), which upstream measures
+11-20% faster prefill than 9536 on the RX 7900 XT.
 
 The first prompt loads the graph and fills the expert cache, which takes minutes on a small card -
 `llama-server` prints nothing until it is ready. Server-side tools (`llama-bench`,
@@ -119,7 +126,7 @@ $ MM=$(nix build --no-link --print-out-paths .#avalon-mmproj)
 $ nix shell .#avalon .#avalon-model --command llama-server \
     -m ./result/Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
     -mm "$MM/mmproj-Qwen3.8-Flash-Next-BF16.gguf" \
-    -c 262144 -b 9536 -ub 9536 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
+    -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
     -md ./result/MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
     --spec-type draft-mtp --spec-draft-n-max 2 \
     -ubd 256 -ctkd q8_0 -ctvd q8_0 \
@@ -193,16 +200,17 @@ services.avalon = {
     HIPBLASLT_HEURISTICS_CACHE_CAPACITY = "3000";
     LLAMA_QSA_TILES = "0";   # back to the per-slice QSA attention of the older engine
     GGML_CUDA_MOE_ARENA_MB = "16384";   # size the experts' RAM arena; auto (default) takes what is free
+    GGML_CUDA_MOE_ARENA_MARGIN_MB = "8192";   # RAM to leave free at start; arenaMarginMb sets this one
     LLAMA_STAGES = "0";      # two cards share the experts instead of running as stages
   };
 };
 ```
 
-Options: `package`, `modelPackage`, `hipArchs`, `launchBlocking`, `maxContext`, `batchSize`,
-`unifiedBatchSize`, `draftBatchSize`, `draftMax`, `cacheQuantK`, `cacheQuantV`, `draftCacheQuant`,
-`modelFile`, `mtpFile`, the `vision.*` set described under [Images](#images), `host`, `port`, `stateDir`,
-`user`, `group`, `extraArgs`, `env`, `openFirewall`. Changing `hipArchs` rebuilds the engine; turning
-`vision.enable` on does not.
+Options: `package`, `modelPackage`, `hipArchs`, `launchBlocking`, `maxContext`, `arenaMarginMb`,
+`batchSize`, `unifiedBatchSize`, `draftBatchSize`, `draftMax`, `cacheQuantK`, `cacheQuantV`,
+`draftCacheQuant`, `modelFile`, `mtpFile`, the `vision.*` set described under [Images](#images), `host`,
+`port`, `stateDir`, `user`, `group`, `extraArgs`, `env`, `openFirewall`. Changing `hipArchs` rebuilds the
+engine; turning `vision.enable` on does not.
 
 To check the server answers:
 
@@ -229,7 +237,9 @@ for the default four on a 16-core machine.
 To move the engine to a newer Avalon commit, change `rev` in `pkgs/by-name/av/avalon/package.nix` and
 set `version` to what that commit's `CMakeLists.txt` reports for `LLAMA_VERSION` (`0.8.0-dev` at the
 commit pinned here); the build reports the new SRI hash on the first attempt, or
-`nix-prefetch-url --unpack <archive url>` gives it without a build. Read the commits since the pin for
+`nix-prefetch-url --unpack <archive url>` gives it without a build. There is no release to follow: the
+fork's two tags (`main-b11524`, `main-b11532`) point at commits of October, far behind the branch, so the
+head of `main` is the version to take. Read the commits since the pin for
 changes to the build and to the launcher's flags before bumping. To move the weights, change
 `revision` in `pkgs/by-name/av/avalon-model/package.nix` and
 re-pin the files whose hashes the build reports. To move the image encoder, change `revision` in
