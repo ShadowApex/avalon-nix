@@ -36,8 +36,13 @@ let
     ;
 
   # The repository's two tags (main-b11524, main-b11532) point at commits of October, well behind main,
-  # so the pin stays a commit: the head of main on 2026-11-16, whose CMakeLists.txt reports 0.8.0-dev.
+  # so the pin stays a commit: the head of main on 2026-11-24, whose CMakeLists.txt reports 0.8.0-dev.
   # A bump means re-pinning the unpacked archive's hash.
+  #
+  # Upstream now recommends ROCm 10.2.0 (AMD's TheRock archive, no root) and still measures 7.2.4, which
+  # is what nixpkgs ships here; the difference is the ROCm tree the engine is compiled against, not the
+  # cmake call. The -isystem $ROCM_PATH/include upstream added for hosts that ship HIP's headers in
+  # /usr/include/hip is moot in the sandbox.
   version = "0.8.0-dev";
 in
 
@@ -48,8 +53,8 @@ stdenv.mkDerivation (finalAttrs: {
   src = fetchFromGitHub {
     owner = "freriadoc";
     repo = "Avalon";
-    rev = "762a3dae8d78ff18acb38e351dfa940328485fd8";
-    hash = "sha256-6Qw9UBadl+aHbzDmzGoBFhX+VpcIGaiqL/r2yuBiMKs=";
+    rev = "dd02d7d97cee24cca4c263b2823eb6cd6a6d7836";
+    hash = "sha256-cfeR+hZOEd7XIe1uLV3v3xGFm6/eNOF+U7L/ctxO2W4=";
   };
 
   nativeBuildInputs = [

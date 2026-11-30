@@ -5,7 +5,7 @@
 only a subset of its experts is resident on the GPU. This flake packages it for NixOS - the HIP
 engine, the quantized weights, the MTP draft head, the image encoder, and a service unit.
 
-Everything is pinned: the engine to the commit `762a3da` of the fork, the weights to the Hugging Face
+Everything is pinned: the engine to the commit `dd02d7d` of the fork, the weights to the Hugging Face
 revision `372fe3a4`, the image encoder to `ed59f92`, each file with its own hash. Nothing is downloaded
 at build time except those pinned files, and the compile itself needs no network.
 
@@ -37,8 +37,10 @@ Two things matter on a gfx1151 APU:
   `boot.kernelParams = [ "ttm.pages_limit=26214400" ]` (100 GiB in 4 KiB pages) if the GPU side needs
   more than that half.
 
-The IQ3_KS quant holds a 262144-token context; above that its dequant scales overflow. The MTP draft
-head proposes two tokens per step.
+The IQ3_KS quant holds a 262144-token context; above that its dequant scales overflow. The engine
+drafts with an n-gram and the MTP head together, the MTP draft up to four tokens a step and fewer where
+a draft token does not pay for its own verification - `env.LLAMA_MTP_ADAPT = "0"` drafts `draftMax` of
+them every step, as before.
 
 The engine holds the experts that do not fit in VRAM in memory of its own, not in the page cache: when
 they all fit the free RAM they are read once with O_DIRECT into anonymous memory and registered with
@@ -91,7 +93,7 @@ $ nix shell .#avalon .#avalon-model --command llama-server \
     -m ./result/Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
     -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
     -md ./result/MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
-    --spec-type draft-mtp --spec-draft-n-max 2 \
+    --spec-type ngram-simple,draft-mtp \
     -ubd 256 -ctkd q8_0 -ctvd q8_0 \
     --host 127.0.0.1 --port 8080
 ```
@@ -99,6 +101,11 @@ $ nix shell .#avalon .#avalon-model --command llama-server \
 `-b`/`-ub 32768` is a ceiling, not a promise: each prompt runs in the largest ubatch the expert cache can
 lend VRAM for (about 20,500 tokens with 4 GiB less VRAM, 4,800 with 8 GiB), which upstream measures
 11-20% faster prefill than 9536 on the RX 7900 XT.
+
+`--spec-type ngram-simple,draft-mtp` is upstream's launcher flag now: the n-gram catches repeated text,
+which pays off on edits (+71% on a code edit upstream, prose unchanged), and the MTP head drafts the rest.
+`--spec-draft-n-max` is left at its default of 4, the ceiling of a length the engine chooses token by
+token; the module passes it explicitly as `services.avalon.draftMax`.
 
 The first prompt loads the graph and fills the expert cache, which takes minutes on a small card -
 `llama-server` prints nothing until it is ready. Server-side tools (`llama-bench`,
@@ -128,7 +135,7 @@ $ nix shell .#avalon .#avalon-model --command llama-server \
     -mm "$MM/mmproj-Qwen3.8-Flash-Next-BF16.gguf" \
     -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
     -md ./result/MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
-    --spec-type draft-mtp --spec-draft-n-max 2 \
+    --spec-type ngram-simple,draft-mtp \
     -ubd 256 -ctkd q8_0 -ctvd q8_0 \
     --host 127.0.0.1 --port 8080
 ```
@@ -157,7 +164,8 @@ Four things to know:
   tokens. `vision.maxTokens` caps that (`--image-max-tokens`); left null, the file's own value is used.
 - Avalon has never measured MTP with pictures, and nothing in the server forbids the combination. If a
   multimodal answer comes back wrong, drop the drafter: `services.avalon.extraArgs = [ "--spec-type"
-  "none" ];`. `extraArgs` is appended, so it overrides the module's `--spec-type draft-mtp`.
+  "none" ];`. `extraArgs` is appended, so it overrides the module's `--spec-type
+  ngram-simple,draft-mtp`.
 - The web UI is not built (`LLAMA_BUILD_UI` is off), so there is no drag-and-drop box; pictures arrive
   through the OpenAI-compatible endpoint.
 
@@ -202,6 +210,7 @@ services.avalon = {
     GGML_CUDA_MOE_ARENA_MB = "16384";   # size the experts' RAM arena; auto (default) takes what is free
     GGML_CUDA_MOE_ARENA_MARGIN_MB = "8192";   # RAM to leave free at start; arenaMarginMb sets this one
     LLAMA_STAGES = "0";      # two cards share the experts instead of running as stages
+    LLAMA_MTP_ADAPT = "0";   # draft draftMax tokens every step instead of choosing the length per token
   };
 };
 ```
@@ -230,7 +239,11 @@ $ nix build --impure -f tests/module.nix --no-link   # the module into a system 
 dir, groups, limits and command line; realising it fetches the pinned weights.
 
 The engine builds with ROCm from nixpkgs (`rocmPackages.clang` and `rocmPackages.rocblas`); this tree
-pins nixpkgs-unstable, which ships ROCm 7.2.4 - the version upstream tested. There is no prebuilt
+pins nixpkgs-unstable, which ships ROCm 7.2.4 - a version upstream still measures, though it now
+recommends 10.2.0, which nixpkgs does not ship. Upstream takes 10.2 from AMD's TheRock archive without
+root, and gives cmake that tree's own `clang++` for HIP, a `CMAKE_PREFIX_PATH`, and
+`-isystem $ROCM_PATH/include` so a distro's `/usr/include/hip` does not win; none of that is needed here,
+where the build sees one ROCm tree from nixpkgs and no system headers. There is no prebuilt
 cache: `nix build .#avalon` compiles HIP kernels for each of the chosen ISAs, roughly twenty minutes
 for the default four on a 16-core machine.
 

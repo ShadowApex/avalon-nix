@@ -120,8 +120,11 @@ in
 
     draftMax = lib.mkOption {
       type = lib.types.int;
-      default = 2;
-      description = "Draft tokens accepted per step (--spec-draft-n-max)";
+      default = 4;
+      description = "The ceiling on draft tokens per step (--spec-draft-n-max). The engine takes fewer:
+        it decides the MTP draft's length token by token, keeping a draft token while its chance of being
+        accepted pays for verifying it (measured +5.2% against 2 fixed drafts); {env}`LLAMA_MTP_ADAPT = 0`
+        drafts this many every step, which was the earlier advice";
     };
 
     cacheQuantK = lib.mkOption {
@@ -243,7 +246,9 @@ in
         + "GGML_CUDA_MOE_ARENA_MB sizes the experts' RAM arena (auto: whatever is free at start), "
         + "GGML_CUDA_MOE_ARENA_MARGIN_MB is the free-RAM margin of that choice "
         + "({option}`services.avalon.arenaMarginMb` sets it), "
-        + "LLAMA_STAGES = 0 runs two cards on the shared-experts path instead of as pipeline stages";
+        + "LLAMA_STAGES = 0 runs two cards on the shared-experts path instead of as pipeline stages, "
+        + "LLAMA_MTP_ADAPT = 0 drafts {option}`services.avalon.draftMax` tokens every step instead of "
+        + "choosing the draft's length token by token";
     };
 
     openFirewall = lib.mkOption {
@@ -303,7 +308,7 @@ in
             "-md"
             "${cfg.modelPackage}/MTP/${cfg.mtpFile}"
             "--spec-type"
-            "draft-mtp"
+            "ngram-simple,draft-mtp"
             "--spec-draft-n-max"
             (toString cfg.draftMax)
             "-ubd"
