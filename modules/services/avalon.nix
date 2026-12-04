@@ -4,6 +4,7 @@
 #   services.avalon.enable = true;
 #   services.avalon.hipArchs = [ "gfx1151" ];   # the card's ISA, which the engine is compiled for
 #   services.avalon.launchBlocking = true;      # needed for correct output on that integrated RDNA3.5
+#   services.avalon.hipMaxHwQueues = 5;         # keeps the card idle: RDNA3/4 MES pegs it at 100% above 8 queues
 #   services.avalon.vision.enable = true;       # images as well as text, with the shared Flash-Next projector,
 #                                               # which encodes on the CPU unless vision.offload is set
 #
@@ -79,6 +80,17 @@ in
         RDNA3.5 (gfx1151) can return incorrect output from batched inference with asynchronous
         launches - upstream's gfx1151 CI runs with it for that reason - so a gfx1151 host wants it on.
         It costs throughput, so it stays off on discrete cards";
+    };
+
+    hipMaxHwQueues = lib.mkOption {
+      type = lib.types.nullOr lib.types.int;
+      default = null;
+      example = 5;
+      description = "Compute hardware queues per device for the engine's ROCm runtime ({env}`GPU_MAX_HW_QUEUES`);
+        null leaves the engine's own cap of 7. RDNA3 and RDNA4 MES loses track of a process that holds 9
+        compute queues and then keeps the card at full utilization and max shader clock while it is idle,
+        so those hosts want the process at 8 or fewer. The runtime gives the process this cap plus two on
+        ROCm 7.2.4, which nixpkgs ships, so 5 there";
     };
 
     maxContext = lib.mkOption {
@@ -359,6 +371,9 @@ in
           }
           // lib.optionalAttrs (cfg.arenaMarginMb != null) {
             GGML_CUDA_MOE_ARENA_MARGIN_MB = toString cfg.arenaMarginMb;
+          }
+          // lib.optionalAttrs (cfg.hipMaxHwQueues != null) {
+            GPU_MAX_HW_QUEUES = toString cfg.hipMaxHwQueues;
           }
           // cfg.env
         );

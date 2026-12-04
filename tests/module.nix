@@ -28,8 +28,12 @@ in
         launchBlocking = true;
         vision.enable = true;
         openFirewall = true;
+        hipMaxHwQueues = 5;
         env.AMD_P2U_WAIT_ENABLE = "1";
-        extraArgs = [ "--moe-cache-cpu-overlap" "2" ];
+        extraArgs = [
+          "--moe-cache-cpu-overlap"
+          "2"
+        ];
       };
     }
   ];

@@ -40,6 +40,24 @@ Two things matter on a gfx1151 APU:
   `boot.kernelParams = [ "ttm.pages_limit=26214400" ]` (100 GiB in 4 KiB pages) if the GPU side needs
   more than that half.
 
+RDNA3 and RDNA4 carry one more trap, upstream's #13, #45 and #67 and AMD's own MES defect
+([ROCm/ROCK-Kernel-Driver#153](https://github.com/ROCm/ROCK-Kernel-Driver/issues/153)): a process holding
+9 compute KFD queues wedges MES, the queue scheduler, which then cycles through the empty queues and
+reports the card at 100 % busy and full shader clock for as long as the process lives - measured on a
+gfx1100 at 105 W and 3115 MHz with the memory clock still idle at 96 MHz, memory activity at 0 %, the
+server using no CPU, and generation unaffected. It arrives lazily at the first prompt of a few thousand
+tokens, where the prefill ring's copy stream opens the ninth queue, and only a process restart clears it.
+Keep the process at 8 queues or fewer with `services.avalon.hipMaxHwQueues`. The engine's own cap of 7 is
+not enough on every runtime: on ROCm 7.2.4, which the pinned nixpkgs ships, the runtime gives the process
+this cap plus two, so 5 there. Count the queues after a long prompt:
+
+```console
+$ for t in /sys/class/kfd/kfd/proc/$(pgrep -x llama-server)/queues/*/type; do cat $t; done | grep -c 0
+```
+
+The same MES losing its queues is what writes `MES might be in unrecoverable state, issue a GPU reset`
+into the kernel log, the reset taking the server down with it.
+
 The IQ3_KS quant holds a 262144-token context; above that its dequant scales overflow. The engine
 drafts with an n-gram and the MTP head together, the MTP draft up to four tokens a step and fewer where
 a draft token does not pay for its own verification - `env.LLAMA_MTP_ADAPT = "0"` drafts `draftMax` of
@@ -224,7 +242,7 @@ services.avalon = {
 };
 ```
 
-Options: `package`, `modelPackage`, `hipArchs`, `launchBlocking`, `maxContext`, `arenaMarginMb`,
+Options: `package`, `modelPackage`, `hipArchs`, `launchBlocking`, `hipMaxHwQueues`, `maxContext`, `arenaMarginMb`,
 `batchSize`, `unifiedBatchSize`, `draftBatchSize`, `draftMax`, `cacheQuantK`, `cacheQuantV`,
 `draftCacheQuant`, `modelFile`, `mtpFile`, the `vision.*` set described under [Images](#images), `host`,
 `port`, `stateDir`, `user`, `group`, `extraArgs`, `env`, `openFirewall`. Changing `hipArchs` rebuilds the
