@@ -5,13 +5,14 @@
 # The engine needs nothing added to build it: tools/server links mtmd, and the Avalon tree builds the tools,
 # so llama-server already takes -mm and reports vision capabilities. Pictures are this file plus that flag.
 #
-# It comes from ISTA's GSQ-RCO repository rather than the Avalon one, which publishes no projector. The whole
-# Qwen3.8-Flash-Next line shares this file: the tower and the merger come from the checkpoint both quants were
-# made from, and its projection is 2560 wide, the embedding length of the qwen4exp architecture the Avalon
-# quant uses. Strata, which serves the same line on the same tokens, pins the same file.
+# Avalon publishes no projector, so it takes Unsloth's: upstream's install.sh downloads this file next to the
+# model (SKIP_VISION=1 leaves it out) and its launcher loads it with --no-mmproj-offload, and docs/vision.md
+# measures it on a gfx1100 and a gfx1030. The whole Qwen3.8-Flash-Next line shares the tower: it and its
+# merger come from the checkpoint the quants were made from, and its projection is 2560 wide, the embedding
+# length of the qwen4exp architecture the Avalon quant uses.
 #
-# 449M parameters in BF16, 907 MB: on the GPU it is ~0.9 GiB on top of what the context and the expert cache
-# already hold, and services.avalon.vision.offload = false keeps it on the CPU instead.
+# 449M parameters at 16 bits, 904 MB. Upstream keeps the encoder on the CPU so that its ~0.9 GiB of VRAM stays
+# with the expert cache; services.avalon.vision.offload = true moves it onto the card.
 
 {
   lib,
@@ -20,19 +21,19 @@
 }:
 
 let
-  revision = "ed59f92082b1e93c0e96d60a8b11aab089b52f09"; # HF main, 2026-09-29
+  revision = "f5d175de2cf7f720d45d6064019a81fcf056e986"; # HF main, 2026-11-13
   file = {
-    name = "mmproj-Qwen3.8-Flash-Next-BF16.gguf";
-    hash = "sha256-sagiWXAoFqUzDXvXYHzZZ2sReA55/3NIwhED/zzkm9A=";
+    name = "mmproj-F16.gguf";
+    hash = "sha256-H3t/C5hM8GXGBDYMKcgJg2LtYbKQ2w/xLG82C7GoqYA=";
   };
 in
 
 stdenvNoCC.mkDerivation (finalAttrs: {
   pname = "avalon-mmproj";
-  version = "bf16";
+  version = "f16";
 
   src = fetchurl {
-    url = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/${revision}/${file.name}";
+    url = "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/${revision}/${file.name}";
     hash = file.hash;
   };
 
@@ -47,7 +48,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
 
   meta = {
     description = "Image encoder for Qwen3.8-Flash-Next, as a llama.cpp multimodal projector";
-    homepage = "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF";
+    homepage = "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF";
     license = lib.licenses.unfreeRedistributable;
     sourceProvenance = with lib.sourceTypes; [ binaryNativeCode ];
     platforms = [ "x86_64-linux" ];

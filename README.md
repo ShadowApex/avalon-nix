@@ -5,15 +5,15 @@
 only a subset of its experts is resident on the GPU. This flake packages it for NixOS - the HIP
 engine, the quantized weights, the MTP draft head, the image encoder, and a service unit.
 
-Everything is pinned: the engine to the commit `dd02d7d` of the fork, the weights to the Hugging Face
-revision `372fe3a4`, the image encoder to `ed59f92`, each file with its own hash. Nothing is downloaded
+Everything is pinned: the engine to the commit `525aff2` of the fork, the weights to the Hugging Face
+revision `372fe3a4`, the image encoder to `f5d175d`, each file with its own hash. Nothing is downloaded
 at build time except those pinned files, and the compile itself needs no network.
 
 ## Hardware
 
 | | Minimum |
 |---|---|
-| GPU | RDNA3 with 20 GB+ of VRAM, offline (upstream measures gfx1100, the RX 7900 XT/XTX), a gfx1151 APU, or RDNA4 (upstream's installer takes it, one user reports it working, unmeasured) |
+| GPU | RDNA3 with 20 GB+ of VRAM, offline (upstream measures gfx1100, the RX 7900 XT/XTX), a gfx1151 APU, or RDNA4 and RDNA2 by users (an R9700; a 16 GB RX 6800 XT holding the whole 262k context), unmeasured upstream |
 | RAM | 16 GB is upstream's floor now (~49 t/s there, ~88 at 32 GB; experts the host cannot hold are read again from disk); 32 GB or more is the comfortable line, 64 GB or more on a gfx1151 APU, whose GPU memory is system memory |
 | Disk | ~98 GiB: the 89 GiB of weights plus the build |
 
@@ -21,10 +21,13 @@ at build time except those pinned files, and the compile itself needs no network
 `gfx1100`/`gfx1101`/`gfx1102`; its `install.sh` also takes RDNA4 (`gfx1201`/`gfx1200`) past a warning -
 a user reported 86.6 t/s on a Radeon AI PRO R9700 - and refuses APUs, while the default here adds
 `gfx1151` (Ryzen AI MAX / Strix Halo, RDNA3.5), which the fork's own ROCm CI runs. Any
-gfx9/gfx10/gfx11/gfx12 ISA is accepted, but anything outside the default four is unmeasured, and the
-chunked prompt GDN kernel is RDNA3-only, so an RDNA4 host asks for its own ISA with
-`services.avalon.hipArchs = [ "gfx1201" ];`. Below 20 GB of VRAM the 256k context with MTP may not
-fit - `services.avalon.maxContext = 65536;` is upstream's suggestion.
+gfx9/gfx10/gfx11/gfx12 ISA is accepted, but anything outside the default four is measured by users rather
+than by upstream, and the chunked prompt GDN kernel is RDNA3-only, so an RDNA4 host asks for its own ISA
+with `services.avalon.hipArchs = [ "gfx1201" ];`. RDNA2 (`gfx1030`) now has kernels of its own: a list per
+query over the prompt's attention past 8192 cells, by `dp4a` where there is no WMMA, which is what a
+16 GB RX 6800 XT uses to hold the 262k context (`GGML_CUDA_QATTN_RDNA2=0` goes back to the dense slices).
+Below 20 GB of VRAM the 256k context with MTP may not fit without those kernels -
+`services.avalon.maxContext = 65536;` is upstream's suggestion.
 
 Two things matter on a gfx1151 APU:
 
@@ -58,7 +61,7 @@ them back on the shared-experts path.
 ```console
 $ nix build .#avalon          # the engine: llama-server and its CLI tools
 $ nix build .#avalon-mtp      # the shared MTP draft head, 1.4 GiB
-$ nix build .#avalon-mmproj   # the shared image encoder, 907 MB
+$ nix build .#avalon-mmproj   # the shared image encoder, 904 MB
 $ nix build .#avalon-model    # the quantized model, 89 GiB, with the draft head in MTP/
 ```
 
@@ -114,16 +117,16 @@ The first prompt loads the graph and fills the expert cache, which takes minutes
 ## Images
 
 The engine builds llama.cpp's mtmd library already - `tools/server` links it, and this flake builds the
-tools tree - so pictures are a weight and a flag rather than a rebuild: `-mm PROJECTOR`. Avalon's own
-repository publishes no projector, so `avalon-mmproj` pins the one the whole Qwen3.8-Flash-Next line
-shares, from ISTA's GSQ-RCO quantization - the file Strata serves images with. The Avalon quant keeps
-ISTA's experts and requantizes only the up/gate tensors of the language model, so the tower and its merger
-still fit it: the projector emits 2560-wide rows, which is the embedding length of the `qwen4exp`
-architecture the model declares, and the model's own chat template renders `image_url` parts into
-`vision_start`/`vision_end`.
+tools tree - so pictures are a weight and a flag rather than a rebuild: `-mm PROJECTOR`. Avalon publishes
+no projector of its own, so its `install.sh` downloads Unsloth's `mmproj-F16.gguf` next to the model and
+its launcher loads it with `--no-mmproj-offload`; `avalon-mmproj` pins that same file, which upstream's
+`docs/vision.md` measures on a gfx1100 and on a gfx1030. The whole Qwen3.8-Flash-Next line shares this
+tower - it and its merger come from the checkpoint both quants were made from - and its projection is
+2560 wide, which is the embedding length of the `qwen4exp` architecture the model declares, and the
+model's own chat template renders `image_url` parts into `vision_start`/`vision_end`.
 
 ```console
-$ nix build .#avalon-mmproj   # 449M-parameter vision tower, BF16, 907 MB
+$ nix build .#avalon-mmproj   # 449M-parameter vision tower, 16-bit, 904 MB
 ```
 
 Without NixOS, add the flag to the line from the section above:
@@ -132,7 +135,7 @@ Without NixOS, add the flag to the line from the section above:
 $ MM=$(nix build --no-link --print-out-paths .#avalon-mmproj)
 $ nix shell .#avalon .#avalon-model --command llama-server \
     -m ./result/Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
-    -mm "$MM/mmproj-Qwen3.8-Flash-Next-BF16.gguf" \
+    -mm "$MM/mmproj-F16.gguf" --no-mmproj-offload \
     -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
     -md ./result/MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
     --spec-type ngram-simple,draft-mtp \
@@ -150,20 +153,26 @@ $ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: applicatio
 On NixOS:
 
 ```nix
-services.avalon.vision.enable = true;   # adds -mm, and the projector, to the unit
+services.avalon.vision.enable = true;   # adds -mm, the projector, and --no-mmproj-offload
 ```
 
-Options: `vision.enable`, `vision.package`, `vision.file`, `vision.maxTokens`, `vision.offload`.
+Options: `vision.enable`, `vision.package`, `vision.file`, `vision.maxTokens`, `vision.minTokens`,
+`vision.offload`.
 
 Four things to know:
 
-- The tower is BF16, so encoding on the card wants ~0.9 GiB of VRAM on top of the 19.7 GiB the 256k
-  context already holds with MTP and the expert cache. On a 20 GB card use `vision.offload = false` - the
-  encoder then runs on the CPU, slower per picture - or `services.avalon.maxContext = 65536;`.
+- The unit leaves the encoder on the CPU, as upstream's launcher does, so the tower's ~0.9 GiB stays with
+  the expert cache and a picture costs a few seconds of CPU before its prompt. `vision.offload = true`
+  puts it on the card, on top of the 19.7 GiB the 256k context already holds with MTP and the expert
+  cache - more than a 20 GB card has, where upstream's suggestion is `services.avalon.maxContext = 65536;`.
 - The encoder works at 768x768 with 16-pixel patches and a 2x2 merge, so a full-resolution picture is 576
-  tokens. `vision.maxTokens` caps that (`--image-max-tokens`); left null, the file's own value is used.
-- Avalon has never measured MTP with pictures, and nothing in the server forbids the combination. If a
-  multimodal answer comes back wrong, drop the drafter: `services.avalon.extraArgs = [ "--spec-type"
+  tokens. `vision.maxTokens` caps that (`--image-max-tokens`) and `vision.minTokens` floors it
+  (`--image-min-tokens`); left null, the file's own values are used. The server warns at load that
+  Qwen-VL wants `--image-min-tokens 1024` for grounding, boxes and positions, which upstream does not
+  need to read text or describe a picture.
+- Upstream now measures pictures with MTP on: a test image inside a 19k-token prompt on a gfx1100, then
+  98 - 104 t/s of generation, and an agent session over editor screenshots on a gfx1030. If a multimodal
+  answer comes back wrong, drop the drafter: `services.avalon.extraArgs = [ "--spec-type"
   "none" ];`. `extraArgs` is appended, so it overrides the module's `--spec-type
   ngram-simple,draft-mtp`.
 - The web UI is not built (`LLAMA_BUILD_UI` is off), so there is no drag-and-drop box; pictures arrive
@@ -256,8 +265,8 @@ head of `main` is the version to take. Read the commits since the pin for
 changes to the build and to the launcher's flags before bumping. To move the weights, change
 `revision` in `pkgs/by-name/av/avalon-model/package.nix` and
 re-pin the files whose hashes the build reports. To move the image encoder, change `revision` in
-`pkgs/by-name/av/avalon-mmproj/package.nix`; its file name is the default of
-`services.avalon.vision.file`, so a rename means changing both.
+`pkgs/by-name/av/avalon-mmproj/package.nix`; a rename means changing the file name there, in
+`avalon-model`'s `mmprojName`, and as the default of `services.avalon.vision.file`.
 
 ## License
 

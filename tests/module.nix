@@ -2,7 +2,7 @@
 #
 #   nix build --impure -f tests/module.nix --no-link --print-out-paths
 #
-# Realising the toplevel fetches the pinned weights - ~91 GiB, plus the 907 MB image encoder this test turns
+# Realising the toplevel fetches the pinned weights - ~91 GiB, plus the 904 MB image encoder this test turns
 # on - and starts nothing.
 let
   src = <nixpkgs>;

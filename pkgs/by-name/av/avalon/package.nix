@@ -36,8 +36,13 @@ let
     ;
 
   # The repository's two tags (main-b11524, main-b11532) point at commits of October, well behind main,
-  # so the pin stays a commit: the head of main on 2026-11-24, whose CMakeLists.txt reports 0.8.0-dev.
+  # so the pin stays a commit: the head of main on 2026-12-02, whose CMakeLists.txt reports 0.8.0-dev.
   # A bump means re-pinning the unpacked archive's hash.
+  #
+  # The 25 commits since dd02d7d touch two cmake files: scripts/ui-assets.cmake, which accepts the split
+  # SvelteKit asset layout, and tests/CMakeLists.txt. The UI and the tests stay off here, so no cmake option
+  # this package sets has changed. The one new kernel file is a header, moe-f16.cuh, taken by upstream's own
+  # glob over the *.cuh of ggml-cuda.
   #
   # Upstream now recommends ROCm 10.2.0 (AMD's TheRock archive, no root) and still measures 7.2.4, which
   # is what nixpkgs ships here; the difference is the ROCm tree the engine is compiled against, not the
@@ -53,8 +58,8 @@ stdenv.mkDerivation (finalAttrs: {
   src = fetchFromGitHub {
     owner = "freriadoc";
     repo = "Avalon";
-    rev = "dd02d7d97cee24cca4c263b2823eb6cd6a6d7836";
-    hash = "sha256-cfeR+hZOEd7XIe1uLV3v3xGFm6/eNOF+U7L/ctxO2W4=";
+    rev = "525aff21ed2d3b41cfc895c0796a2be02c7936a2";
+    hash = "sha256-dUEnTXt9p8MRv/DGl/5JWRSDJR8EM0DD3Mk94WrJ/+I=";
   };
 
   nativeBuildInputs = [

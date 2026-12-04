@@ -4,7 +4,8 @@
 #   services.avalon.enable = true;
 #   services.avalon.hipArchs = [ "gfx1151" ];   # the card's ISA, which the engine is compiled for
 #   services.avalon.launchBlocking = true;      # needed for correct output on that integrated RDNA3.5
-#   services.avalon.vision.enable = true;       # images as well as text, with the shared Flash-Next projector
+#   services.avalon.vision.enable = true;       # images as well as text, with the shared Flash-Next projector,
+#                                               # which encodes on the CPU unless vision.offload is set
 #
 # The model is ~89 GiB of GGUF. The engine keeps the experts that do not fit in VRAM in memory of its
 # own - registered in place, or in an arena, read from the file with O_DIRECT rather than through the
@@ -28,7 +29,7 @@ let
   cfg = config.services.avalon;
   modelName = "Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf";
   mtpName = "mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf";
-  mmprojName = "mmproj-Qwen3.8-Flash-Next-BF16.gguf";
+  mmprojName = "mmproj-F16.gguf";
 in
 {
   options.services.avalon = {
@@ -64,7 +65,10 @@ in
         upstream measures, plus gfx1151 (Ryzen AI MAX / Strix Halo, RDNA3.5), which upstream's installer
         refuses but its own CI runs. RDNA4 (gfx1201/gfx1200), accepted by upstream's installer and
         reported working by a user, is left out for the same reason: unmeasured, and without the
-        RDNA3-only chunked prompt GDN kernel - an RDNA4 host asks for its own ISA";
+        RDNA3-only chunked prompt GDN kernel - an RDNA4 host asks for its own ISA. RDNA2 (gfx1030) is left
+        out too, though the engine gives it a prompt attention of its own now, a list per query by dp4a
+        past 8192 cells (measured by a user on a 16 GB RX 6800 XT, and off with
+        {env}`GGML_CUDA_QATTN_RDNA2 = 0`)";
     };
 
     launchBlocking = lib.mkOption {
@@ -168,7 +172,7 @@ in
     vision.package = lib.mkOption {
       type = lib.types.package;
       default = pkgs.avalon-mmproj;
-      description = "The multimodal projector: the vision tower the Qwen3.8-Flash-Next line shares, 907 MB. It comes from ISTA's quantization, not from Avalon's, which publishes no projector";
+      description = "The multimodal projector: the vision tower the Qwen3.8-Flash-Next line shares, 904 MB. It comes from Unsloth's quantization, the file upstream's installer downloads and its launcher loads, since Avalon publishes no projector";
     };
 
     vision.file = lib.mkOption {
@@ -184,11 +188,18 @@ in
       description = "Image tokens per picture (--image-max-tokens); the file decides when null. The encoder works at 768x768 with 16-pixel patches and a 2x2 merge, so a full-resolution picture is 576 tokens";
     };
 
+    vision.minTokens = lib.mkOption {
+      type = lib.types.nullOr lib.types.int;
+      default = null;
+      example = 1024;
+      description = "Floor on image tokens per picture (--image-min-tokens); the file decides when null. The server warns at load that Qwen-VL wants 1024 for grounding - boxes and positions - which upstream does not need to read text or describe a picture";
+    };
+
     vision.offload = lib.mkOption {
       type = lib.types.bool;
-      default = true;
-      example = false;
-      description = "Encode on the GPU (add {option}`--no-mmproj-offload` to the server when false). The tower wants ~0.9 GiB of VRAM on top of the context and the expert cache, so a 20 GB card may want it off; that encodes on the CPU, which is slower per picture";
+      default = false;
+      example = true;
+      description = "Encode on the card rather than the CPU (left false, the unit passes `--no-mmproj-offload`, as upstream's launcher does). The tower wants ~0.9 GiB of VRAM, which upstream leaves with the expert cache: a picture then costs a few seconds of CPU before its prompt, and a card with VRAM to spare can take the tower instead";
     };
 
     host = lib.mkOption {
@@ -330,6 +341,10 @@ in
             ++ lib.optionals (cfg.vision.maxTokens != null) [
               "--image-max-tokens"
               (toString cfg.vision.maxTokens)
+            ]
+            ++ lib.optionals (cfg.vision.minTokens != null) [
+              "--image-min-tokens"
+              (toString cfg.vision.minTokens)
             ]
             ++ lib.optionals (!cfg.vision.offload) [
               "--no-mmproj-offload"

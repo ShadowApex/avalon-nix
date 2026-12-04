@@ -22,7 +22,7 @@
 
 let
   revision = "372fe3a4e572c5ba75a90e579de0695633d083a8"; # HF main, 2026-10-23
-  mmprojName = "mmproj-Qwen3.8-Flash-Next-BF16.gguf";
+  mmprojName = "mmproj-F16.gguf";
   baseUrl = "https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF/resolve/${revision}";
 
   files = [
