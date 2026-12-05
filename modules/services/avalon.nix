@@ -90,7 +90,9 @@ in
         null leaves the engine's own cap of 7. RDNA3 and RDNA4 MES loses track of a process that holds 9
         compute queues and then keeps the card at full utilization and max shader clock while it is idle,
         so those hosts want the process at 8 or fewer. The runtime gives the process this cap plus two on
-        ROCm 7.2.4, which nixpkgs ships, so 5 there";
+        ROCm 7.2.4, which nixpkgs ships, so 5 there. The cap is not free: the HIP runtime runs transfers
+        in parallel only up to the queues it may use, and serializes the rest, which costs a server that
+        streams experts from host RAM some of its throughput. Set it to clear the wedge, not to tune";
     };
 
     maxContext = lib.mkOption {
@@ -134,13 +136,27 @@ in
       description = "Batch size of the MTP draft (-ubd)";
     };
 
+    specType = lib.mkOption {
+      type = lib.types.str;
+      default = "draft-mtp";
+      example = "ngram-simple,draft-mtp";
+      description = "The drafter (--spec-type), one type or a comma-separated pair. Upstream's launcher
+        asks for ngram-simple,draft-mtp: the n-gram catches repeated text (+71% on a code edit upstream,
+        prose unchanged) and the MTP head drafts the rest. An n-gram draft that is not accepted still
+        costs its verification pass, and acceptance of the pair fell well below that of draft-mtp alone on
+        a gfx1100 host running agent traffic (see the README), so the module keeps the MTP head alone and
+        leaves the pair to hosts whose traffic repeats";
+    };
+
     draftMax = lib.mkOption {
       type = lib.types.int;
-      default = 4;
-      description = "The ceiling on draft tokens per step (--spec-draft-n-max). The engine takes fewer:
-        it decides the MTP draft's length token by token, keeping a draft token while its chance of being
-        accepted pays for verifying it (measured +5.2% against 2 fixed drafts); {env}`LLAMA_MTP_ADAPT = 0`
-        drafts this many every step, which was the earlier advice";
+      default = 2;
+      description = "Draft tokens per step (--spec-draft-n-max). Upstream's ceiling is 4, and the engine
+        takes fewer: it decides the MTP draft's length token by token, keeping a draft token while its
+        chance of being accepted pays for verifying it (+5.2% there against 2 fixed drafts, and
+        {env}`LLAMA_MTP_ADAPT = 0` drafts the full ceiling every step). The ceiling costs what it gets
+        back only where the drafts are accepted, so the module keeps 2; {option}`services.avalon.specType`
+        and the README carry the acceptance numbers behind that";
     };
 
     cacheQuantK = lib.mkOption {
@@ -331,7 +347,7 @@ in
             "-md"
             "${cfg.modelPackage}/MTP/${cfg.mtpFile}"
             "--spec-type"
-            "ngram-simple,draft-mtp"
+            cfg.specType
             "--spec-draft-n-max"
             (toString cfg.draftMax)
             "-ubd"

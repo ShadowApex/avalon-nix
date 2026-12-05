@@ -29,6 +29,8 @@ in
         vision.enable = true;
         openFirewall = true;
         hipMaxHwQueues = 5;
+        specType = "ngram-simple,draft-mtp";
+        draftMax = 4;
         env.AMD_P2U_WAIT_ENABLE = "1";
         extraArgs = [
           "--moe-cache-cpu-overlap"

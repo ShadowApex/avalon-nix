@@ -29,6 +29,11 @@ query over the prompt's attention past 8192 cells, by `dp4a` where there is no W
 Below 20 GB of VRAM the 256k context with MTP may not fit without those kernels -
 `services.avalon.maxContext = 65536;` is upstream's suggestion.
 
+On the CPU side the package names the x86 ISA options it wants (AVX, AVX2, BMI2, FMA, F16C: x86-64-v3)
+rather than leaving them to `GGML_NATIVE`, which is off in the sandbox. With it off they all default off,
+and the CPU backend then builds for baseline x86-64 - part of the hosted MoE's experts is computed there,
+and upstream's `install.sh` warns outright on a machine without AVX2.
+
 Two things matter on a gfx1151 APU:
 
 - batched inference can return wrong output while kernel launches are asynchronous, so set
@@ -49,7 +54,10 @@ server using no CPU, and generation unaffected. It arrives lazily at the first p
 tokens, where the prefill ring's copy stream opens the ninth queue, and only a process restart clears it.
 Keep the process at 8 queues or fewer with `services.avalon.hipMaxHwQueues`. The engine's own cap of 7 is
 not enough on every runtime: on ROCm 7.2.4, which the pinned nixpkgs ships, the runtime gives the process
-this cap plus two, so 5 there. Count the queues after a long prompt:
+this cap plus two, so 5 there. The cap is not free: HIP runs transfers in parallel only up to the queues it
+may use and serializes the rest, so a server that streams experts from host RAM pays for it in generation.
+The option defaults to null - the engine's own cap - and wants setting when the wedge shows, not before.
+Count the queues after a long prompt:
 
 ```console
 $ for t in /sys/class/kfd/kfd/proc/$(pgrep -x llama-server)/queues/*/type; do cat $t; done | grep -c 0
@@ -58,10 +66,10 @@ $ for t in /sys/class/kfd/kfd/proc/$(pgrep -x llama-server)/queues/*/type; do ca
 The same MES losing its queues is what writes `MES might be in unrecoverable state, issue a GPU reset`
 into the kernel log, the reset taking the server down with it.
 
-The IQ3_KS quant holds a 262144-token context; above that its dequant scales overflow. The engine
-drafts with an n-gram and the MTP head together, the MTP draft up to four tokens a step and fewer where
-a draft token does not pay for its own verification - `env.LLAMA_MTP_ADAPT = "0"` drafts `draftMax` of
-them every step, as before.
+The IQ3_KS quant holds a 262144-token context; above that its dequant scales overflow. The module drafts
+with the MTP head alone, two tokens a step; upstream's launcher takes an n-gram with the MTP head and a
+ceiling of four, which `services.avalon.specType` and `services.avalon.draftMax` both reach - see
+[Running it without NixOS](#running-it-without-nixos) for why the two are separate.
 
 The engine holds the experts that do not fit in VRAM in memory of its own, not in the page cache: when
 they all fit the free RAM they are read once with O_DIRECT into anonymous memory and registered with
@@ -114,7 +122,7 @@ $ nix shell .#avalon .#avalon-model --command llama-server \
     -m ./result/Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf \
     -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
     -md ./result/MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
-    --spec-type ngram-simple,draft-mtp \
+    --spec-type draft-mtp --spec-draft-n-max 2 \
     -ubd 256 -ctkd q8_0 -ctvd q8_0 \
     --host 127.0.0.1 --port 8080
 ```
@@ -123,10 +131,21 @@ $ nix shell .#avalon .#avalon-model --command llama-server \
 lend VRAM for (about 20,500 tokens with 4 GiB less VRAM, 4,800 with 8 GiB), which upstream measures
 11-20% faster prefill than 9536 on the RX 7900 XT.
 
-`--spec-type ngram-simple,draft-mtp` is upstream's launcher flag now: the n-gram catches repeated text,
-which pays off on edits (+71% on a code edit upstream, prose unchanged), and the MTP head drafts the rest.
-`--spec-draft-n-max` is left at its default of 4, the ceiling of a length the engine chooses token by
-token; the module passes it explicitly as `services.avalon.draftMax`.
+The drafter is where this module parts from upstream. Upstream's launcher passes
+`--spec-type ngram-simple,draft-mtp --spec-draft-n-max 4`: the n-gram catches repeated text, which pays
+off on edits (+71% on a code edit upstream, prose unchanged), and the MTP head drafts the rest up to a
+ceiling the engine shortens token by token (+5.2% against two fixed drafts). A rejected draft has still
+cost its verification pass, so the pair only pays where its drafts are accepted, and on one gfx1100 host
+the draft acceptance printed under agent traffic ran 0.33 - 0.54 with the pair at 4 against 0.75 - 0.90
+with `draft-mtp` at 2. Those were different requests, so it is a hint and not a controlled measurement;
+the module keeps `draft-mtp` at 2, and upstream's line is:
+
+```nix
+services.avalon = {
+  specType = "ngram-simple,draft-mtp";
+  draftMax = 4;
+};
+```
 
 The first prompt loads the graph and fills the expert cache, which takes minutes on a small card -
 `llama-server` prints nothing until it is ready. Server-side tools (`llama-bench`,
@@ -156,7 +175,7 @@ $ nix shell .#avalon .#avalon-model --command llama-server \
     -mm "$MM/mmproj-F16.gguf" --no-mmproj-offload \
     -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
     -md ./result/MTP/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf \
-    --spec-type ngram-simple,draft-mtp \
+    --spec-type draft-mtp --spec-draft-n-max 2 \
     -ubd 256 -ctkd q8_0 -ctvd q8_0 \
     --host 127.0.0.1 --port 8080
 ```
@@ -191,8 +210,8 @@ Four things to know:
 - Upstream now measures pictures with MTP on: a test image inside a 19k-token prompt on a gfx1100, then
   98 - 104 t/s of generation, and an agent session over editor screenshots on a gfx1030. If a multimodal
   answer comes back wrong, drop the drafter: `services.avalon.extraArgs = [ "--spec-type"
-  "none" ];`. `extraArgs` is appended, so it overrides the module's `--spec-type
-  ngram-simple,draft-mtp`.
+  "none" ];`. `extraArgs` is appended, so it overrides the module's own `--spec-type`, whatever
+  `services.avalon.specType` holds.
 - The web UI is not built (`LLAMA_BUILD_UI` is off), so there is no drag-and-drop box; pictures arrive
   through the OpenAI-compatible endpoint.
 
@@ -243,7 +262,7 @@ services.avalon = {
 ```
 
 Options: `package`, `modelPackage`, `hipArchs`, `launchBlocking`, `hipMaxHwQueues`, `maxContext`, `arenaMarginMb`,
-`batchSize`, `unifiedBatchSize`, `draftBatchSize`, `draftMax`, `cacheQuantK`, `cacheQuantV`,
+`batchSize`, `unifiedBatchSize`, `draftBatchSize`, `specType`, `draftMax`, `cacheQuantK`, `cacheQuantV`,
 `draftCacheQuant`, `modelFile`, `mtpFile`, the `vision.*` set described under [Images](#images), `host`,
 `port`, `stateDir`, `user`, `group`, `extraArgs`, `env`, `openFirewall`. Changing `hipArchs` rebuilds the
 engine; turning `vision.enable` on does not.

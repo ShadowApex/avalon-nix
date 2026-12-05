@@ -92,6 +92,15 @@ stdenv.mkDerivation (finalAttrs: {
     (cmakeBool "BUILD_SHARED_LIBS" true)
     (cmakeBool "CMAKE_SKIP_BUILD_RPATH" true)
     (cmakeBool "GGML_NATIVE" false)
+    # GGML_NATIVE off takes every x86 ISA option off with it: they default to INS_ENB, which cmake clears
+    # under SOURCE_DATE_EPOCH. The CPU backend then builds for baseline x86-64, and part of the hosted
+    # MoE's experts is computed there - upstream's install.sh asks for AVX2 outright. So name the ISAs
+    # (x86-64-v3) rather than turning GGML_NATIVE on, which would tie the build to the build machine.
+    (cmakeBool "GGML_AVX" true)
+    (cmakeBool "GGML_AVX2" true)
+    (cmakeBool "GGML_BMI2" true)
+    (cmakeBool "GGML_FMA" true)
+    (cmakeBool "GGML_F16C" true)
     (cmakeBool "GGML_HIP" true)
     (cmakeFeature "CMAKE_HIP_COMPILER" "${rocmPackages.llvm.clang}/bin/clang")
     (cmakeFeature "CMAKE_HIP_ARCHITECTURES" (lib.concatStringsSep ";" hipArchs))
