@@ -1,21 +1,25 @@
-# Avalon: Qwen3.8-Flash-Next on one AMD GPU
+# Avalon: Qwen3.8-Flash-Next and Qwen4-35B-A3B on one AMD GPU
 
-[Avalon](https://github.com/freriadoc/Avalon) is a llama.cpp fork that serves
-`Qwen3.8-Flash-Next-Avalon-GGUF` on a single AMD card: the full model is memory-mapped from RAM and
-only a subset of its experts is resident on the GPU. This flake packages it for NixOS - the HIP
-engine, the quantized weights, the MTP draft head, the image encoder, and a service unit.
+[Avalon](https://github.com/freriadoc/Avalon) is a llama.cpp fork that serves a large MoE on a single
+AMD card: the full model is memory-mapped from RAM and only a subset of its experts is resident on the
+GPU. Two models load: `Qwen3.8-Flash-Next-Avalon-GGUF`, the model Avalon is tuned on, and - since the
+engine's December 5 commits - `Qwen4-35B-A3B-Avalon-GGUF`. `services.avalon.model` picks one. This flake
+packages it for NixOS - the HIP engine, both models with their MTP draft heads, the image encoder of the
+Qwen3.8 line, and a service unit.
 
-Everything is pinned: the engine to the commit `525aff2` of the fork, the weights to the Hugging Face
-revision `372fe3a4`, the image encoder to `f5d175d`, each file with its own hash. Nothing is downloaded
-at build time except those pinned files, and the compile itself needs no network.
+Everything is pinned: the engine to the commit `fb78456` of the fork, the Qwen3.8 weights to the Hugging
+Face revision `372fe3a4`, the Qwen4 weights to `3746551` and its draft head to ggml-org's `d41263c`, the
+image encoder to `f5d175d`, each file with its own hash. Nothing is downloaded at build time except those
+pinned files, and the compile itself needs no network.
 
 ## Hardware
 
 | | Minimum |
 |---|---|
+| Model | `qwen3.8`, the reference, or `qwen4` (Qwen4-35B-A3B: 256 experts and a 15.4 GB per-layer embedding table). The card and the 256k context are the same; the RAM, the disk and the draft batch are not |
 | GPU | RDNA3 with 20 GB+ of VRAM, offline (upstream measures gfx1100, the RX 7900 XT/XTX), a gfx1151 APU, or RDNA4 and RDNA2 by users (an R9700; a 16 GB RX 6800 XT holding the whole 262k context), unmeasured upstream |
-| RAM | 16 GB is upstream's floor now (~49 t/s there, ~88 at 32 GB; experts the host cannot hold are read again from disk); 32 GB or more is the comfortable line, 64 GB or more on a gfx1151 APU, whose GPU memory is system memory |
-| Disk | ~98 GiB: the 89 GiB of weights plus the build |
+| RAM | `qwen3.8`: 16 GB is upstream's floor now (~49 t/s there, ~88 at 32 GB; experts the host cannot hold are read again from disk), 32 GB or more is the comfortable line, 64 GB or more on a gfx1151 APU, whose GPU memory is system memory. `qwen4`: 64 GB, which is where upstream measures it - its 20.5 GB of experts and its 15.4 GB embedding table stay in RAM - and it refuses 14 GB or less outright |
+| Disk | ~98 GiB for `qwen3.8` (the 89 GiB of weights plus the build), ~44 GiB for `qwen4` (39 GiB of weights) |
 
 `hipArchs` below decides which cards the compiled engine runs on. Upstream builds and measures
 `gfx1100`/`gfx1101`/`gfx1102`; its `install.sh` also takes RDNA4 (`gfx1201`/`gfx1200`) past a warning -
@@ -82,13 +86,30 @@ with a desktop session running (~51 GiB free) gets an arena of ~46 GiB of them i
 pipeline stages by default, which upstream has measured on NVIDIA only - `env.LLAMA_STAGES = "0";` puts
 them back on the shared-experts path.
 
+Both models want that memory left alone. The experts are registered with KFD without being pinned, so when
+the kernel compacts memory it moves one of their pages and the driver stops every GPU queue of the server
+until it is remapped (steps of 0.5 - 2.5 s). Upstream's `install.sh` therefore checks three kernel
+settings and, under `AVALON_TUNE=1`, writes `vm.compaction_proactiveness = 0`,
+`vm.watermark_boost_factor = 0` and `vm.watermark_scale_factor = 30` to `/etc/sysctl.d`; the unit does the
+same through `boot.kernel.sysctl` unless `services.avalon.kernelMemoryTuning = false;`. Its launcher also
+starts the server in a `systemd-run --user --scope` with `MemorySwapMax=0`, which the unit gets directly
+from `MemorySwapMax = "0"` unless `services.avalon.disableSwap = false;`. To do it by hand outside NixOS:
+
+```console
+$ printf 'vm.compaction_proactiveness = 0\nvm.watermark_boost_factor = 0\nvm.watermark_scale_factor = 30\n' | sudo tee /etc/sysctl.d/99-avalon-mem.conf
+$ sudo sysctl -p /etc/sysctl.d/99-avalon-mem.conf
+$ systemd-run --user --scope -q -p MemorySwapMax=0 llama-server ...   # the scope is optional; the settings are not
+```
+
 ## Packages
 
 ```console
-$ nix build .#avalon          # the engine: llama-server and its CLI tools
-$ nix build .#avalon-mtp      # the shared MTP draft head, 1.4 GiB
-$ nix build .#avalon-mmproj   # the shared image encoder, 904 MB
-$ nix build .#avalon-model    # the quantized model, 89 GiB, with the draft head in MTP/
+$ nix build .#avalon              # the engine: llama-server and its CLI tools, for either model
+$ nix build .#avalon-mtp          # Qwen3.8's shared MTP draft head, 1.4 GiB
+$ nix build .#avalon-mmproj       # Qwen3.8's shared image encoder, 904 MB
+$ nix build .#avalon-model        # the Qwen3.8 quant, 89 GiB, with the draft head in MTP/
+$ nix build .#avalon-mtp-qwen4    # Qwen4's draft head - ggml-org's Q8_0, 2.0 GB
+$ nix build .#avalon-model-qwen4  # the Qwen4 quant, 39 GiB, with that head in MTP/
 ```
 
 `avalon-model` is the model's 33 shards, the expert ranking (`moe-cache-ranking.bin`) and the MTP
@@ -106,8 +127,13 @@ have no use for it. `pkgs.avalon-model.override { mmprojPackage = pkgs.avalon-mm
 model directory as `vision/` for a host that wants one path; the service takes the projector on its own
 either way.
 
-All three weight packages carry `meta.unfree = true`: they are redistributable, not free. Building them
-needs `allowUnfree`, which the flake's own package set already enables, so `nix build .#avalon-model`
+`avalon-model-qwen4` is three shards - the third is the per-layer n-gram embedding table (PLE) in Q5_1 -
+and the license, with ggml-org's draft head in `MTP/`. Its own repository carries no draft head, no expert
+ranking and no projector, and `install.sh` downloads none of those for it. Its weights and its head are
+Apache 2.0 like the base model, so they need no `allowUnfree`.
+
+The three Qwen3.8 weight packages carry `meta.unfree = true`: they are redistributable, not free. Building
+them needs `allowUnfree`, which the flake's own package set already enables, so `nix build .#avalon-model`
 works as-is. With the overlay (`overlays.default`) into your own nixpkgs, set
 `nixpkgs.config.allowUnfree = true` yourself.
 
@@ -127,11 +153,31 @@ $ nix shell .#avalon .#avalon-model --command llama-server \
     --host 127.0.0.1 --port 8080
 ```
 
+Qwen4 takes the same line with its own head, a wider draft batch, and one environment variable - what
+upstream's `avalon-server-qwen4` launcher runs:
+
+```console
+$ GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=256 \
+  nix shell .#avalon .#avalon-model-qwen4 --command llama-server \
+    -m ./result/Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf \
+    -c 262144 -b 32768 -ub 32768 -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1 \
+    -md ./result/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf \
+    --spec-type draft-mtp --spec-draft-n-max 2 \
+    -ubd 1024 -ctkd q8_0 -ctvd q8_0 \
+    --host 127.0.0.1 --port 8080
+```
+
+The 256 KiB floor is the expert cache's, and it is what upstream measures Qwen4 with: its experts are
+0.7 MiB down projections among others. `-ubd 1024` and `--spec-draft-n-max 2` go together - Avalon's own
+variable draft length, up to 4, is ~10 % slower with ggml-org's head. The engine turns the expert cache's
+tail skip off for this model on its own, so every token computes all its experts
+(`GGML_CUDA_MOE_TAIL_SKIP=7` puts it back), and Qwen4 has no projector, so there is no `-mm`.
+
 `-b`/`-ub 32768` is a ceiling, not a promise: each prompt runs in the largest ubatch the expert cache can
 lend VRAM for (about 20,500 tokens with 4 GiB less VRAM, 4,800 with 8 GiB), which upstream measures
 11-20% faster prefill than 9536 on the RX 7900 XT.
 
-The drafter is where this module parts from upstream. Upstream's launcher passes
+The drafter is where this module parts from upstream. Upstream's `qwen3.8` launcher passes
 `--spec-type ngram-simple,draft-mtp --spec-draft-n-max 4`: the n-gram catches repeated text, which pays
 off on edits (+71% on a code edit upstream, prose unchanged), and the MTP head drafts the rest up to a
 ceiling the engine shortens token by token (+5.2% against two fixed drafts). A rejected draft has still
@@ -161,6 +207,10 @@ its launcher loads it with `--no-mmproj-offload`; `avalon-mmproj` pins that same
 tower - it and its merger come from the checkpoint both quants were made from - and its projection is
 2560 wide, which is the embedding length of the `qwen4exp` architecture the model declares, and the
 model's own chat template renders `image_url` parts into `vision_start`/`vision_end`.
+
+Qwen4-35B-A3B is not in that story: Avalon publishes no projector for it, upstream has not tried one with
+it (its `install.sh` downloads none for that model), and `services.avalon.vision.enable` asserts against
+`model = "qwen4"`.
 
 ```console
 $ nix build .#avalon-mmproj   # 449M-parameter vision tower, 16-bit, 904 MB
@@ -233,6 +283,7 @@ services.avalon.env.PATH = "${pkgs.ffmpeg}/bin:/run/current-system/sw/bin";
 
   services.avalon = {
     enable = true;
+    # model = "qwen4";      # Qwen4-35B-A3B instead of the reference Qwen3.8-Flash-Next
     # The card's own ISA; the default builds the three desktop RDNA3 ISAs upstream tests plus gfx1151.
     hipArchs = [ "gfx1151" ];
     launchBlocking = true;  # correct output on gfx1151; leave off on a discrete card
@@ -243,7 +294,12 @@ services.avalon.env.PATH = "${pkgs.ffmpeg}/bin:/run/current-system/sw/bin";
 
 The unit runs `llama-server` as the `avalon` user from `/var/lib/avalon`, with `render` and `video`
 groups, `/dev/kfd` and `/dev/dri` allowed, `LimitMEMLOCK=infinity` (ROCm pins the resident experts),
-and no start timeout. Its command line is the launcher flags above; `extraArgs` appends to it and
+`MemorySwapMax = "0"`, and no start timeout. It also writes the three kernel memory settings of
+[Hardware](#hardware) host-wide. Those last two are `disableSwap` and `kernelMemoryTuning`, either set to
+`false` to leave the unit and the host alone.
+
+`model` picks the weights, the draft head, `-ubd`, and `GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB`; everything else
+is the same for both models. Its command line is the launcher flags above; `extraArgs` appends to it and
 `env` covers the engine's tuning switches, e.g.:
 
 ```nix
@@ -261,11 +317,12 @@ services.avalon = {
 };
 ```
 
-Options: `package`, `modelPackage`, `hipArchs`, `launchBlocking`, `hipMaxHwQueues`, `maxContext`, `arenaMarginMb`,
-`batchSize`, `unifiedBatchSize`, `draftBatchSize`, `specType`, `draftMax`, `cacheQuantK`, `cacheQuantV`,
-`draftCacheQuant`, `modelFile`, `mtpFile`, the `vision.*` set described under [Images](#images), `host`,
-`port`, `stateDir`, `user`, `group`, `extraArgs`, `env`, `openFirewall`. Changing `hipArchs` rebuilds the
-engine; turning `vision.enable` on does not.
+Options: `model`, `package`, `modelPackage`, `hipArchs`, `launchBlocking`, `hipMaxHwQueues`, `maxContext`,
+`arenaMarginMb`, `kernelMemoryTuning`, `disableSwap`, `batchSize`, `unifiedBatchSize`, `draftBatchSize`,
+`specType`, `draftMax`, `cacheQuantK`, `cacheQuantV`, `draftCacheQuant`, `modelFile`, `mtpFile`, the
+`vision.*` set described under [Images](#images), `host`, `port`, `stateDir`, `user`, `group`, `extraArgs`,
+`env`, `openFirewall`. Changing `hipArchs` rebuilds the engine; changing `model` or turning `vision.enable`
+on does not.
 
 To check the server answers:
 
@@ -276,17 +333,18 @@ $ curl -s http://127.0.0.1:8080/v1/models | head
 ## Development
 
 ```console
-$ nix flake show     # packages.avalon / avalon-model / avalon-mtp / default, nixosModules.avalon
+$ nix flake show     # the six packages and default, nixosModules.avalon, overlays.default
 $ nix flake check    # evaluates the outputs; it does not build the packages
 $ nix build --impure -f tests/module.nix --no-link   # the module into a system toplevel
 ```
 
 `tests/module.nix` evaluates the service into a bootable NixOS system, which is how to check the unit's
-dir, groups, limits and command line; realising it fetches the pinned weights.
+dir, groups, limits and command line; realising it fetches the pinned weights. It takes `model` as an
+argument (`--argstr model qwen4`, ~39 GiB instead of ~91 GiB).
 
 The engine builds with ROCm from nixpkgs (`rocmPackages.clang` and `rocmPackages.rocblas`); this tree
 pins nixpkgs-unstable, which ships ROCm 7.2.4 - a version upstream still measures, though it now
-recommends 10.2.0, which nixpkgs does not ship. Upstream takes 10.2 from AMD's TheRock archive without
+recommends 10.2.0, which nixpkgs does not ship. Qwen4's published numbers are measured on 10.2. Upstream takes 10.2 from AMD's TheRock archive without
 root, and gives cmake that tree's own `clang++` for HIP, a `CMAKE_PREFIX_PATH`, and
 `-isystem $ROCM_PATH/include` so a distro's `/usr/include/hip` does not win; none of that is needed here,
 where the build sees one ROCm tree from nixpkgs and no system headers. There is no prebuilt
@@ -299,14 +357,17 @@ commit pinned here); the build reports the new SRI hash on the first attempt, or
 `nix-prefetch-url --unpack <archive url>` gives it without a build. There is no release to follow: the
 fork's two tags (`main-b11524`, `main-b11532`) point at commits of October, far behind the branch, so the
 head of `main` is the version to take. Read the commits since the pin for
-changes to the build and to the launcher's flags before bumping. To move the weights, change
+changes to the build and to the launcher's flags before bumping, and `install.sh` in particular: it holds
+the per-model names, flags and environment that `services.avalon.model` copies. To move the weights, change
 `revision` in `pkgs/by-name/av/avalon-model/package.nix` and
-re-pin the files whose hashes the build reports. To move the image encoder, change `revision` in
-`pkgs/by-name/av/avalon-mmproj/package.nix`; a rename means changing the file name there, in
-`avalon-model`'s `mmprojName`, and as the default of `services.avalon.vision.file`.
+re-pin the files whose hashes the build reports; the same for `avalon-model-qwen4` and its head in
+`avalon-mtp-qwen4`, whose files are pinned to their repositories' LFS SHA-256 too. To move the image
+encoder, change `revision` in `pkgs/by-name/av/avalon-mmproj/package.nix`; a rename means changing the file
+name there, in `avalon-model`'s `mmprojName`, and as the default of `services.avalon.vision.file`.
 
 ## License
 
-MIT for the engine (as upstream); Apache 2.0 for the quantized weights. The image encoder carries the Qwen
-community license its own file declares. The weights are redistributable but not free, so they are marked
-`unfree` in the package metadata.
+MIT for the engine (as upstream). The Qwen3.8 quant and its draft head carry the Qwen community license:
+redistributable but not free, so they are marked `unfree` in the package metadata. The Qwen4 quant and its
+draft head are Apache 2.0, as their base model. The image encoder carries the Qwen community license its
+own file declares.

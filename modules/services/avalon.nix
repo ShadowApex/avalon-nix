@@ -1,15 +1,18 @@
-# The Avalon inference service: llama-server from the Avalon fork serving the pinned Qwen3.8-Flash-Next
-# GGUF on an AMD card, with the launch flags upstream's install.sh hands the server.
+# The Avalon inference service: llama-server from the Avalon fork serving one of the two pinned GGUF quants -
+# Qwen3.8-Flash-Next, the reference, or Qwen4-35B-A3B - on an AMD card, with the launch flags upstream's
+# install.sh hands the server for that model.
 #
 #   services.avalon.enable = true;
+#   services.avalon.model = "qwen4";            # Qwen4-35B-A3B: ~39 GiB of files, measured with 64 GB of RAM
 #   services.avalon.hipArchs = [ "gfx1151" ];   # the card's ISA, which the engine is compiled for
 #   services.avalon.launchBlocking = true;      # needed for correct output on that integrated RDNA3.5
 #   services.avalon.hipMaxHwQueues = 5;         # keeps the card idle: RDNA3/4 MES pegs it at 100% above 8 queues
 #   services.avalon.vision.enable = true;       # images as well as text, with the shared Flash-Next projector,
-#                                               # which encodes on the CPU unless vision.offload is set
+#                                               # which encodes on the CPU unless vision.offload is set (Qwen3.8)
 #
-# The model is ~89 GiB of GGUF. The engine keeps the experts that do not fit in VRAM in memory of its
-# own - registered in place, or in an arena, read from the file with O_DIRECT rather than through the
+# Qwen3.8 is ~89 GiB of GGUF; Qwen4-35B-A3B is ~39 GiB, of which 20.5 GiB of experts and a 15.4 GiB
+# embedding table stay in RAM, so upstream measures that one with 64 GB. The engine keeps the experts that
+# do not fit in VRAM in memory of its own - registered in place, or in an arena, read from the file with O_DIRECT rather than through the
 # page cache - and takes the RAM free when it starts less a margin (GGML_CUDA_MOE_ARENA_MARGIN_MB,
 # 4 GiB; services.avalon.arenaMarginMb). A cgroup's memory.max counts as free, so a unit with
 # MemoryMax= bounds it, and what matters is free at that moment rather than installed: the 49.7 GiB of
@@ -20,6 +23,13 @@
 # GTT (about half of RAM by default), so such a host wants 64 GB of RAM or more. Two cards of one
 # model are run as pipeline stages by default, which upstream has measured on NVIDIA only:
 # `env.LLAMA_STAGES = "0";` puts them back on the shared-experts path.
+#
+# Either model wants the host's memory left alone: the experts are registered with KFD without being pinned, so a
+# kernel compaction stops every GPU queue of the server until it has remapped them (steps of 0.5 - 2.5 s). Upstream's
+# installer writes vm.compaction_proactiveness=0, vm.watermark_boost_factor=0 and vm.watermark_scale_factor=30 to
+# /etc/sysctl.d under AVALON_TUNE=1 - services.avalon.kernelMemoryTuning does the same through boot.kernel.sysctl -
+# and starts the server in a scope that never swaps, which the unit gets from MemorySwapMax=0
+# (services.avalon.disableSwap).
 {
   config,
   lib,
@@ -28,13 +38,54 @@
 }:
 let
   cfg = config.services.avalon;
-  modelName = "Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf";
-  mtpName = "mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf";
   mmprojName = "mmproj-F16.gguf";
+
+  # What upstream's install.sh hands the server per model: the package to open, the first shard, the draft head,
+  # the draft batch, and the environment. Qwen3.8 ships its expert ranking and its MTP head in the model's own
+  # repository; Qwen4's head is ggml-org's Q8_0 (its BF16 one aborts at load) and it ships no ranking at all.
+  models = {
+    "qwen3.8" = {
+      package = pkgs.avalon-model;
+      modelFile = "Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf";
+      mtpFile = "mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf";
+      draftBatchSize = 256;
+      env = { };
+      vision = true;
+    };
+    qwen4 = {
+      package = pkgs.avalon-model-qwen4;
+      modelFile = "Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf";
+      mtpFile = "mtp-Qwen4-35B-A3B-Q8_0.gguf";
+      draftBatchSize = 1024;
+      # the expert cache's floor, and what upstream measures with: Qwen4's experts are ~0.7 MiB down projections
+      env = {
+        GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB = "256";
+      };
+      vision = false;
+    };
+  };
+  model = models.${cfg.model};
 in
 {
   options.services.avalon = {
-    enable = lib.mkEnableOption "Avalon, the Qwen3.8-Flash-Next inference server on ROCm";
+    enable = lib.mkEnableOption "Avalon, the Qwen MoE inference server on ROCm";
+
+    model = lib.mkOption {
+      type = lib.types.enum [
+        "qwen3.8"
+        "qwen4"
+      ];
+      default = "qwen3.8";
+      example = "qwen4";
+      description = "Which quant the server serves: `qwen3.8` is Qwen3.8-Flash-Next, the model Avalon is tuned on
+        (~89 GiB of files, 512 experts, 20 GB of VRAM and 16 GB of RAM or more), and `qwen4` is Qwen4-35B-A3B
+        (~39 GiB of files, 256 experts and a 15.4 GB per-layer embedding table, upstream measures it with 64 GB of
+        RAM). The choice sets the defaults of {option}`services.avalon.modelPackage`,
+        {option}`services.avalon.modelFile`, {option}`services.avalon.mtpFile` and
+        {option}`services.avalon.draftBatchSize`, and the environment of
+        {env}`GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB`; {option}`services.avalon.vision.enable` holds to `qwen3.8`,
+        for which the shared projector exists";
+    };
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -45,7 +96,8 @@ in
 
     modelPackage = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.avalon-model;
+      default = model.package;
+      defaultText = lib.literalMD "`pkgs.avalon-model` for `qwen3.8`, `pkgs.avalon-model-qwen4` for `qwen4`";
       description = "The quantized model, whose first shard is opened by name and whose MTP/ directory
         holds the draft head";
     };
@@ -113,6 +165,26 @@ in
         engine registered is never given back - wants a larger margin";
     };
 
+    kernelMemoryTuning = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      example = false;
+      description = "Write the three kernel memory settings upstream measures with, host-wide through
+        {option}`boot.kernel.sysctl`: {env}`vm.compaction_proactiveness = 0`, {env}`vm.watermark_boost_factor = 0`
+        and {env}`vm.watermark_scale_factor = 30`. The experts fill most of the RAM and are registered with KFD
+        without being pinned, so when the kernel compacts memory it moves one of their pages and the driver stops
+        every GPU queue of the server until it is remapped (steps of 0.5 - 2.5 s). These are host settings, not the
+        unit's, and each is {option}`lib.mkDefault`ed, so a host that tunes them its own way wins";
+    };
+
+    disableSwap = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Run the unit where it may not swap ({env}`MemorySwapMax=0`), as upstream's launcher does in the
+        systemd scope it starts the server in. The kernel then takes the page cache and other programs' idle pages
+        instead of the experts and the GPU's host buffers, which it cannot move without stalling the card";
+    };
+
     batchSize = lib.mkOption {
       type = lib.types.int;
       default = 32768;
@@ -132,8 +204,10 @@ in
 
     draftBatchSize = lib.mkOption {
       type = lib.types.int;
-      default = 256;
-      description = "Batch size of the MTP draft (-ubd)";
+      default = model.draftBatchSize;
+      defaultText = lib.literalMD "1024 for `qwen4`, 256 for `qwen3.8`, which is what each launcher passes";
+      description = "Batch size of the MTP draft (-ubd). Qwen4's head drafts in the wider batch, and Avalon's own
+        variable draft length (up to 4, {env}`LLAMA_MTP_ADAPT`) is ~10 % slower with it";
     };
 
     specType = lib.mkOption {
@@ -179,14 +253,16 @@ in
 
     modelFile = lib.mkOption {
       type = lib.types.str;
-      default = modelName;
+      default = model.modelFile;
+      defaultText = lib.literalMD "the first shard of {option}`services.avalon.model`";
       description = "The file opened within {option}`services.avalon.modelPackage`; llama.cpp resolves the
         remaining shards beside it by name";
     };
 
     mtpFile = lib.mkOption {
       type = lib.types.str;
-      default = mtpName;
+      default = model.mtpFile;
+      defaultText = lib.literalMD "the draft head of {option}`services.avalon.model`";
       description = "The draft head within {option}`services.avalon.modelPackage`'s MTP/ directory";
     };
 
@@ -194,7 +270,7 @@ in
       type = lib.types.bool;
       default = false;
       example = true;
-      description = "Accept images as well as text, by giving the server {option}`services.avalon.vision.package` with `-mm`. The engine builds llama.cpp's mtmd library either way, so this costs no rebuild - only the encoder file and the flag";
+      description = "Accept images as well as text, by giving the server {option}`services.avalon.vision.package` with `-mm`. The engine builds llama.cpp's mtmd library either way, so this costs no rebuild - only the encoder file and the flag. It holds to {option}`services.avalon.model` = `qwen3.8`, the line the projector is measured with";
     };
 
     vision.package = lib.mkOption {
@@ -282,6 +358,8 @@ in
       };
       description =
         "Process environment for the unit, for the engine's tuning switches. "
+        + "GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB is set to 256 for qwen4, which is what upstream measures with, "
+        + "and {option}`services.avalon.env` covers it, "
         + "GGML_CUDA_MOE_ARENA_MB sizes the experts' RAM arena (auto: whatever is free at start), "
         + "GGML_CUDA_MOE_ARENA_MARGIN_MB is the free-RAM margin of that choice "
         + "({option}`services.avalon.arenaMarginMb` sets it), "
@@ -303,7 +381,20 @@ in
         assertion = cfg.stateDir == "/var/lib/avalon" || cfg.stateDir == "/var/lib/${cfg.user}";
         message = "services.avalon.stateDir must be /var/lib/${cfg.user}, which StateDirectory creates";
       }
+      {
+        assertion = !cfg.vision.enable || model.vision;
+        message = ''
+          services.avalon.vision.enable needs services.avalon.model = "qwen3.8": Avalon publishes no projector for
+          Qwen4-35B-A3B, and upstream has not tried one with it (its install.sh downloads none for that model)
+        '';
+      }
     ];
+
+    boot.kernel.sysctl = lib.mkIf cfg.kernelMemoryTuning {
+      "vm.compaction_proactiveness" = lib.mkDefault 0;
+      "vm.watermark_boost_factor" = lib.mkDefault 0;
+      "vm.watermark_scale_factor" = lib.mkDefault 30;
+    };
 
     users.users.${cfg.user} = {
       group = cfg.group;
@@ -382,7 +473,8 @@ in
         );
         # cfg.env wins, so the workaround can be overridden by hand.
         Environment = lib.mapAttrsToList (name: value: "${name}=${value}") (
-          lib.optionalAttrs cfg.launchBlocking {
+          model.env
+          // lib.optionalAttrs cfg.launchBlocking {
             HIP_LAUNCH_BLOCKING = "1";
           }
           // lib.optionalAttrs (cfg.arenaMarginMb != null) {
@@ -408,6 +500,10 @@ in
         ProtectHome = true;
         PrivateTmp = true;
         ReadWritePaths = [ cfg.stateDir ];
+      }
+      // lib.optionalAttrs cfg.disableSwap {
+        # the server in a scope that never swaps, as upstream's launcher runs it
+        MemorySwapMax = "0";
       };
     };
 

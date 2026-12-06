@@ -1,5 +1,5 @@
 {
-  description = "Avalon: Qwen3.8-Flash-Next served by a ROCm llama.cpp fork, packaged for NixOS";
+  description = "Avalon: Qwen3.8-Flash-Next and Qwen4-35B-A3B served by a ROCm llama.cpp fork, packaged for NixOS";
 
   inputs.nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
 
@@ -20,8 +20,10 @@
         inherit (pkgs)
           avalon
           avalon-mtp
+          avalon-mtp-qwen4
           avalon-mmproj
           avalon-model
+          avalon-model-qwen4
           ;
         default = pkgs.avalon;
       };

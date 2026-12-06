@@ -1,4 +1,5 @@
-# Avalon: the llama.cpp fork that runs Qwen3.8-Flash-Next with the experts in system RAM (Linux, ROCm).
+# Avalon: the llama.cpp fork that runs Qwen3.8-Flash-Next and Qwen4-35B-A3B with the experts in system RAM
+# (Linux, ROCm). One build serves either model.
 # The model and the MTP draft head are separate packages, and the flags the launcher passes are the
 # NixOS module's business.
 #
@@ -36,13 +37,13 @@ let
     ;
 
   # The repository's two tags (main-b11524, main-b11532) point at commits of October, well behind main,
-  # so the pin stays a commit: the head of main on 2026-12-02, whose CMakeLists.txt reports 0.8.0-dev.
+  # so the pin stays a commit: the head of main on 2026-12-05, whose CMakeLists.txt still reports 0.8.0-dev.
   # A bump means re-pinning the unpacked archive's hash.
   #
-  # The 25 commits since dd02d7d touch two cmake files: scripts/ui-assets.cmake, which accepts the split
-  # SvelteKit asset layout, and tests/CMakeLists.txt. The UI and the tests stay off here, so no cmake option
-  # this package sets has changed. The one new kernel file is a header, moe-f16.cuh, taken by upstream's own
-  # glob over the *.cuh of ggml-cuda.
+  # The 20 commits since 525aff2 touch no cmake file: Qwen4-35B-A3B support (the qwen4 model, and IQ4_K /
+  # IQ5_K / IQ6_K ported from ik_llama.cpp at Avalon's own type ids) is new kernels and new sources, taken by
+  # ggml-cuda's globs over *.cu, *.cuh and template-instances/mmq*.cu. No cmake option this package sets has
+  # changed, and no flag install.sh hands llama-server changed for Qwen3.8.
   #
   # Upstream now recommends ROCm 10.2.0 (AMD's TheRock archive, no root) and still measures 7.2.4, which
   # is what nixpkgs ships here; the difference is the ROCm tree the engine is compiled against, not the
@@ -58,8 +59,8 @@ stdenv.mkDerivation (finalAttrs: {
   src = fetchFromGitHub {
     owner = "freriadoc";
     repo = "Avalon";
-    rev = "525aff21ed2d3b41cfc895c0796a2be02c7936a2";
-    hash = "sha256-dUEnTXt9p8MRv/DGl/5JWRSDJR8EM0DD3Mk94WrJ/+I=";
+    rev = "fb78456b19a0ab5f319b9a8d0ccd18b74b0b61f2";
+    hash = "sha256-sLQAhUDRrubwAHsg6J6KjE0kiihoPDn/JSi7gzs5Aa0=";
   };
 
   nativeBuildInputs = [
@@ -113,7 +114,7 @@ stdenv.mkDerivation (finalAttrs: {
   };
 
   meta = {
-    description = "Inference server for Qwen3.8-Flash-Next with the MoE experts in system RAM, on one AMD GPU (ROCm)";
+    description = "Inference server for Qwen3.8-Flash-Next and Qwen4-35B-A3B with the MoE experts in system RAM, on one AMD GPU (ROCm)";
     homepage = "https://github.com/freriadoc/Avalon";
     license = lib.licenses.mit;
     mainProgram = "llama-server";
