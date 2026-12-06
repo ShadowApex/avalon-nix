@@ -4,6 +4,9 @@
 #
 #   services.avalon.enable = true;
 #   services.avalon.model = "qwen4";            # Qwen4-35B-A3B: ~39 GiB of files, measured with 64 GB of RAM
+#   services.avalon.hardware = {                # the host's hardware, which install.sh detects and Nix cannot
+#     ramGb = 64; vramGb = 24; gpu = "gfx1100"; avx2 = true;
+#   };
 #   services.avalon.hipArchs = [ "gfx1151" ];   # the card's ISA, which the engine is compiled for
 #   services.avalon.launchBlocking = true;      # needed for correct output on that integrated RDNA3.5
 #   services.avalon.hipMaxHwQueues = 5;         # keeps the card idle: RDNA3/4 MES pegs it at 100% above 8 queues
@@ -23,6 +26,12 @@
 # GTT (about half of RAM by default), so such a host wants 64 GB of RAM or more. Two cards of one
 # model are run as pipeline stages by default, which upstream has measured on NVIDIA only:
 # `env.LLAMA_STAGES = "0";` puts them back on the shared-experts path.
+#
+# `services.avalon.hardware` is what install.sh measures on the machine it runs on: RAM, VRAM, the card's ISA and
+# AVX2. Declaring it gets the card-appropriate defaults (hipArchs, launchBlocking on gfx1151, the queue cap on
+# RDNA3/RDNA4, a smaller context below 20 GB of VRAM) and install.sh's checks at its thresholds - what it fails on
+# becomes an assertion, what it warns about becomes a warning, and hardware.strict = false plays FORCE=1. Left
+# unset, no default is derived and the host's RAM, VRAM and card go unchecked; the options keep the defaults they had.
 #
 # Either model wants the host's memory left alone: the experts are registered with KFD without being pinned, so a
 # kernel compaction stops every GPU queue of the server until it has remapped them (steps of 0.5 - 2.5 s). Upstream's
@@ -65,6 +74,121 @@ let
     };
   };
   model = models.${cfg.model};
+  hw = cfg.hardware;
+
+  isIsa = isa: lib.strings.match "gfx[0-9a-f]+" isa != null;
+  hipArchsText = "[ ${lib.concatStringsSep " " cfg.hipArchs} ]";
+
+  # install.sh's floors, in GiB.
+  ramFloor = 14;
+  vramFloor = 20;
+
+  # install.sh's own verdict on a card it cannot measure: gfx1100 is the target it tunes on, RDNA4 has one
+  # user's report, and everything else - gfx1101/1102 among them, as in its case statement - is "should
+  # work, not measured". gfx1151 is the APU its detection refuses but its ROCm CI runs.
+  gpuWarning =
+    gpu:
+    if gpu == null || gpu == "gfx1100" then
+      ""
+    else if
+      lib.elem gpu [
+        "gfx1200"
+        "gfx1201"
+      ]
+    then
+      "services.avalon.hardware.gpu = ${gpu}: RDNA4 is reported working by a user (a Radeon AI PRO R9700) and not measured upstream, and some prompt kernels are RDNA3-only"
+    else if gpu == "gfx1151" then
+      "services.avalon.hardware.gpu = ${gpu}: an APU, which upstream's install.sh refuses but its own ROCm CI runs. The card maps system RAM through the GTT rather than carrying VRAM, so a Strix Halo host wants 64 GiB of RAM, and services.avalon.launchBlocking is turned on for it here"
+    else
+      "services.avalon.hardware.gpu = ${gpu}: should work, not measured - upstream tunes on a gfx1100";
+
+  # RDNA3 (gfx11xx, the gfx1151 APU with it) and RDNA4 (gfx12xx) carry the MES queue wedge: a process holding
+  # nine compute queues has the scheduler report the card at 100 % for as long as it lives. The engine caps
+  # itself at 7 and the ROCm 7.2.4 runtime gives it two more, so the cap wants to be 5 there.
+  # The generation out of the ISA's digits: 11 for gfx1100 and for the gfx1151 APU, 12 for gfx1201, 10 for gfx1030.
+  queueCap =
+    gpu:
+    if
+      gpu != null
+      && lib.elem (lib.strings.substring 3 2 gpu) [
+        "11"
+        "12"
+      ]
+    then
+      5
+    else
+      null;
+
+  # install.sh checks the machine it runs on before it builds. The module cannot read one, so it works off what
+  # the host declares in services.avalon.hardware, at install.sh's thresholds: `fatal` marks what its fail()
+  # stops on, which hardware.strict = false waves through the way FORCE=1 does, and the rest are its warn().
+  # The model's name and its RAM thresholds, as install.sh puts them.
+  modelLabel = if cfg.model == "qwen4" then "Qwen4-35B-A3B" else "Qwen3.8-Flash-Next";
+  ramShort =
+    if cfg.model == "qwen4" then
+      "its 20.5 GiB of experts and its 15.4 GiB embedding table are read from RAM"
+    else
+      "the ~89 GiB model is memory-mapped, so what does not fit in RAM is read again from the disk";
+  ramMeasured = if cfg.model == "qwen4" then 56 else 28;
+  rocmVersion = pkgs.rocmPackages.clr.version;
+
+  checks = [
+    {
+      condition = hw.gpu == null || isIsa hw.gpu;
+      message = "services.avalon.hardware.gpu = ${toString hw.gpu}: not an AMD GPU ISA, which wants the form gfx1100";
+      fatal = true;
+    }
+    {
+      condition = lib.all isIsa cfg.hipArchs;
+      message = "services.avalon.hipArchs = ${hipArchsText}: every entry wants an AMD GPU ISA, which wants the form gfx1100";
+      fatal = true;
+    }
+    {
+      condition = hw.gpu == null || lib.elem hw.gpu cfg.hipArchs;
+      message = "services.avalon.hipArchs = ${hipArchsText} compiles no kernels for services.avalon.hardware.gpu = ${hw.gpu}: the engine will not run on that card";
+      fatal = true;
+    }
+    {
+      condition = hw.gpu == null || gpuWarning hw.gpu == "";
+      message = gpuWarning hw.gpu;
+      fatal = false;
+    }
+    {
+      condition = hw.ramGb == null || hw.ramGb >= ramFloor;
+      message = "services.avalon.hardware.ramGb = ${toString hw.ramGb}: too little RAM for ${modelLabel}, ${ramShort}";
+      fatal = true;
+    }
+    {
+      condition = hw.ramGb == null || hw.ramGb >= ramMeasured;
+      message = "services.avalon.hardware.ramGb = ${toString hw.ramGb}: ${modelLabel} is measured with ${toString ramMeasured} GiB; below that ${ramShort}";
+      fatal = false;
+    }
+    {
+      condition = !(hw.gpu == "gfx1151" && hw.ramGb != null && hw.ramGb < 64);
+      message = "services.avalon.hardware.ramGb = ${toString hw.ramGb} on a gfx1151: the card has no VRAM of its own, it maps system RAM through the GTT (about half of it by default), so a Strix Halo host wants 64 GiB or more";
+      fatal = false;
+    }
+    {
+      condition = hw.vramGb == null || hw.vramGb >= vramFloor;
+      message = "services.avalon.hardware.vramGb = ${toString hw.vramGb}: under ${toString vramFloor} GiB the 256k context with MTP may not fit, and upstream's fallback is services.avalon.maxContext = 65536";
+      fatal = false;
+    }
+    {
+      condition = hw.avx2 == null || hw.avx2;
+      message = "services.avalon.hardware.avx2 = false: the experts computed on the CPU take slower generic kernels (an AVX-only build on a Zen 2: 76 against 98 t/s, MTP)";
+      fatal = false;
+    }
+    {
+      condition = lib.elem (lib.head (lib.strings.splitString "." rocmVersion)) [
+        "7"
+        "10"
+      ];
+      # Not fatal, whatever install.sh does with a ROCm it was pointed at: nixpkgs picks this one, and a host
+      # cannot answer for it.
+      message = "The engine is compiled against ROCm ${rocmVersion} from nixpkgs, which upstream has not tested: it measures 10.2.0 and 7.2.4";
+      fatal = false;
+    }
+  ];
 in
 {
   options.services.avalon = {
@@ -85,6 +209,73 @@ in
         {option}`services.avalon.draftBatchSize`, and the environment of
         {env}`GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB`; {option}`services.avalon.vision.enable` holds to `qwen3.8`,
         for which the shared projector exists";
+    };
+
+    hardware = lib.mkOption {
+      type = lib.types.submodule {
+        options = {
+          ramGb = lib.mkOption {
+            type = lib.types.nullOr lib.types.int;
+            default = null;
+            example = 64;
+            description = "System RAM in GiB, as /proc/meminfo reports it. Below 14 GiB the model cannot be served
+              at all and the system does not evaluate; below what upstream measures that model with
+              ({option}`services.avalon.model` = `qwen3.8`: 28 GiB; `qwen4`: 56 GiB) it warns. A gfx1151 host wants
+              64 GiB or more, since the card maps system RAM through the GTT rather than carrying VRAM";
+          };
+
+          vramGb = lib.mkOption {
+            type = lib.types.nullOr lib.types.int;
+            default = null;
+            example = 24;
+            description = "VRAM in GiB, as mem_info_vram_total reports it. Below 20 GiB the 256k context with MTP may
+              not fit, which is upstream's warning, and {option}`services.avalon.maxContext` defaults to its fallback
+              of 65536";
+          };
+
+          gpu = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            example = "gfx1100";
+            apply = gpu: if gpu == null then null else lib.strings.toLower gpu;
+            description = "The card's ISA, as rocminfo reports it: `gfx1100` is the target upstream tunes, and every
+              other ISA it takes comes with that warning of its own. It sets {option}`services.avalon.hipArchs` to
+              that one ISA, turns {option}`services.avalon.launchBlocking` on for gfx1151 and
+              {option}`services.avalon.hipMaxHwQueues` to 5 on RDNA3 and RDNA4, and a
+              {option}`services.avalon.hipArchs` holding no kernels for it fails the evaluation";
+          };
+
+          avx2 = lib.mkOption {
+            type = lib.types.nullOr lib.types.bool;
+            default = null;
+            example = true;
+            description = "Whether the CPU has AVX2, as /proc/cpuinfo reports it. The engine is built for x86-64-v3,
+              and part of the hosted MoE's experts is computed on the CPU, so false warns that those experts take
+              slower generic kernels (an AVX-only build on a Zen 2: 76 against 98 t/s with MTP)";
+          };
+
+          strict = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            example = false;
+            description = "Enforce what install.sh fails on - the RAM floor, the card's ISA, and a
+              {option}`services.avalon.hipArchs` holding no kernels for it - as assertions, so the system does not
+              evaluate. false turns each into a warning instead, the way its FORCE=1 goes on past a failed check";
+          };
+        };
+      };
+      default = { };
+      defaultText = lib.literalExpression "{ }";
+      example = {
+        ramGb = 64;
+        vramGb = 24;
+        gpu = "gfx1100";
+        avx2 = true;
+      };
+      description = "What the host's hardware is, which install.sh measures on the machine it runs on and the module
+        cannot read: RAM, VRAM, the card's ISA, and AVX2. Declaring it takes the defaults that fit that machine and
+        install.sh's checks at its thresholds - what it fails on becomes an assertion and what it warns about a
+        warning. Left unset, no default is derived and the host's RAM, VRAM and card go unchecked";
     };
 
     package = lib.mkOption {
@@ -376,6 +567,18 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    # What the declared card decides, every one a lib.mkDefault so a value set beside it still wins.
+    services.avalon.hipArchs = lib.mkIf (hw.gpu != null) (lib.mkDefault [ hw.gpu ]);
+    services.avalon.launchBlocking = lib.mkIf (hw.gpu == "gfx1151") (lib.mkDefault true);
+    services.avalon.hipMaxHwQueues = lib.mkIf (queueCap hw.gpu != null) (
+      lib.mkDefault (queueCap hw.gpu)
+    );
+    services.avalon.maxContext = lib.mkIf (hw.vramGb != null && hw.vramGb < vramFloor) (
+      lib.mkDefault 65536
+    );
+
+    warnings = map (c: c.message) (lib.filter (c: !c.condition && (!c.fatal || !hw.strict)) checks);
+
     assertions = [
       {
         assertion = cfg.stateDir == "/var/lib/avalon" || cfg.stateDir == "/var/lib/${cfg.user}";
@@ -388,7 +591,11 @@ in
           Qwen4-35B-A3B, and upstream has not tried one with it (its install.sh downloads none for that model)
         '';
       }
-    ];
+    ]
+    ++ map (c: {
+      assertion = c.condition || !c.fatal || !hw.strict;
+      inherit (c) message;
+    }) checks;
 
     boot.kernel.sysctl = lib.mkIf cfg.kernelMemoryTuning {
       "vm.compaction_proactiveness" = lib.mkDefault 0;

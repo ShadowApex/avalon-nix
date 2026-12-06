@@ -8,8 +8,22 @@
 #
 #   nix eval --impure --expr '(import ./tests/module.nix { model = "qwen4"; })'   # the toplevel, without realising it
 #   nix eval --impure -f tests/module.nix --argstr model qwen4                    # ditto, the path alone
+#
+# The host's hardware can be declared here too, which is what services.avalon.hardware does on a real system. The
+# machine this test describes is a gfx1151 with 64 GiB of RAM, so these two say what install.sh would stop on:
+#
+#   nix eval --impure -f tests/module.nix --argstr model qwen4 --arg ramGb 8        # too little RAM for that model
+#   nix eval --impure -f tests/module.nix --argstr gpu gfx1100                      # hipArchs compiles it nothing
+#
+# Every value set here besides the derived ones wins over them, which is why hipArchs, launchBlocking and
+# hipMaxHwQueues are set outright: they cover what a gfx1151 host would otherwise be given.
 {
   model ? "qwen3.8",
+  ramGb ? 64,
+  vramGb ? null,
+  gpu ? "gfx1151",
+  avx2 ? true,
+  strict ? true,
 }:
 let
   src = <nixpkgs>;
@@ -32,6 +46,15 @@ in
       services.avalon = {
         enable = true;
         inherit model;
+        hardware = {
+          inherit
+            ramGb
+            vramGb
+            gpu
+            avx2
+            strict
+            ;
+        };
         hipArchs = [ "gfx1151" ];
         launchBlocking = true;
         vision.enable = model == "qwen3.8"; # no projector exists for qwen4

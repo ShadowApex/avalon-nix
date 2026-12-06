@@ -33,6 +33,15 @@ query over the prompt's attention past 8192 cells, by `dp4a` where there is no W
 Below 20 GB of VRAM the 256k context with MTP may not fit without those kernels -
 `services.avalon.maxContext = 65536;` is upstream's suggestion.
 
+`services.avalon.hardware` tells the module what the host is, which is what `install.sh` measures on the
+machine it runs on: RAM and VRAM in GiB, the card's ISA, and whether the CPU has AVX2. Declaring it takes
+the defaults that fit that machine - `hipArchs` to the card's one ISA, `launchBlocking` on for gfx1151,
+`hipMaxHwQueues` to 5 on RDNA3 and RDNA4, `maxContext` down to 65536 under 20 GiB of VRAM - and the same
+checks at the same thresholds: what the installer fails on becomes an assertion that stops the system from
+evaluating, what it warns about becomes a warning, and `hardware.strict = false` plays its `FORCE=1`. Left
+unset, no default is derived and the host goes unchecked - though a `hipArchs` entry that is not an ISA says
+so either way. See [install.sh parity](#installsh-parity).
+
 On the CPU side the package names the x86 ISA options it wants (AVX, AVX2, BMI2, FMA, F16C: x86-64-v3)
 rather than leaving them to `GGML_NATIVE`, which is off in the sandbox. With it off they all default off,
 and the CPU backend then builds for baseline x86-64 - part of the hosted MoE's experts is computed there,
@@ -317,7 +326,16 @@ services.avalon = {
 };
 ```
 
-Options: `model`, `package`, `modelPackage`, `hipArchs`, `launchBlocking`, `hipMaxHwQueues`, `maxContext`,
+```nix
+services.avalon.hardware = {
+  ramGb = 64;      # /proc/meminfo: 14 GiB is the floor, 28 GiB for qwen3.8 and 56 for qwen4 are the line upstream measures
+  vramGb = 24;     # mem_info_vram_total: under 20 GiB the 256k context with MTP may not fit
+  gpu = "gfx1100"; # rocminfo: sets hipArchs, and every ISA but this one comes with a warning
+  avx2 = true;     # /proc/cpuinfo: false warns that the experts computed on the CPU take generic kernels
+};
+```
+
+Options: `model`, `hardware`, `package`, `modelPackage`, `hipArchs`, `launchBlocking`, `hipMaxHwQueues`, `maxContext`,
 `arenaMarginMb`, `kernelMemoryTuning`, `disableSwap`, `batchSize`, `unifiedBatchSize`, `draftBatchSize`,
 `specType`, `draftMax`, `cacheQuantK`, `cacheQuantV`, `draftCacheQuant`, `modelFile`, `mtpFile`, the
 `vision.*` set described under [Images](#images), `host`, `port`, `stateDir`, `user`, `group`, `extraArgs`,
@@ -330,6 +348,55 @@ To check the server answers:
 $ curl -s http://127.0.0.1:8080/v1/models | head
 ```
 
+### install.sh parity
+
+Upstream's `install.sh` - at `fb78456`, the commit the engine is pinned to - checks the machine, downloads a
+model, builds the server for the card it found, and writes a launcher. The flake replaces the build and the
+launcher with a pinned derivation and a unit; what is left is the machine's checks, which the installer
+measures and the module can only be told about through `services.avalon.hardware`.
+
+Its settings:
+
+| `install.sh` | here |
+|---|---|
+| `AVALON_MODEL` | `services.avalon.model` |
+| `AMDGPU_TARGETS` | `services.avalon.hardware.gpu`, which sets `hipArchs` |
+| `FORCE=1` | `services.avalon.hardware.strict = false` |
+| `SKIP_VISION=1` | `services.avalon.vision.enable`, inverted |
+| `AVALON_TUNE=1` | `services.avalon.kernelMemoryTuning`, on by default through `boot.kernel.sysctl` |
+| `$ROCM`, `AVALON_DIR`, `MODEL_DIR`, `BIN_DIR` and its `PATH` notice, `JOBS`, `SKIP_MODEL` | nothing to set: the engine is built from ROCm in nixpkgs, the weights arrive as pinned store paths, and the unit replaces the launcher |
+
+Its machine checks, at its thresholds:
+
+| | `install.sh` measures | the module with `hardware` |
+|---|---|---|
+| RAM | fails under 14 GiB; warns under 28 GiB for Qwen3.8 and 56 for Qwen4 | `ramGb`: the same, as an assertion and then a warning |
+| VRAM | warns under ~19 GiB that the 256k context with MTP may not fit, and suggests `-c 65536` | `vramGb`: warns under 20 GiB, and defaults `maxContext` to 65536 |
+| GPU | fails unless `rocminfo` reports RDNA3 or RDNA4; warns for every ISA but gfx1100 | `gpu`: warns per ISA; a `hipArchs` holding no kernels for it fails the evaluation |
+| CPU | warns when `/proc/cpuinfo` has no AVX2 | `avx2 = false` warns |
+| ROCm | fails on a version outside 7.x and 10.x | warns when the ROCm nixpkgs builds the engine against leaves those lines - 7.2.4 at the pin here. The tree is nixpkgs' choice rather than the host's, so it warns instead of failing |
+| OS, tools, disk | fails on anything but Linux, without `git`/`cmake`/`python3`, or without room for ~98/44 GiB | nothing to measure: NixOS is Linux, the build carries its own tools, and evaluation sees no filesystem. The disk line stays in [Hardware](#hardware) |
+
+The unit's command line is the launcher's: `-m` the first shard, `-c 262144 -b 32768 -ub 32768 -fa on
+-ctk q8_0 -ctv q4_0 --jinja --parallel 1`, the draft head at `-md` with its `-ubd` and `--spec-*`,
+`-ctkd/-ctvd`, `--mmproj` with `--no-mmproj-offload` when vision is on, and `--host`/`--port`. Its
+environment is the launcher's `$ENVS` - `GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB=256` for Qwen4 - its
+`WorkingDirectory` is the launcher's `cd`, `MemorySwapMax=0` is its `systemd-run --user --scope`, and
+`extraArgs` is its `"$@"`.
+
+Where the two part ways, on purpose:
+
+| `install.sh` | the module | why |
+|---|---|---|
+| drafts with `--spec-type ngram-simple,draft-mtp` | `specType = "draft-mtp"` | measured: the pair's acceptance fell below the MTP head alone on a gfx1100 running agent traffic - see [Running it without NixOS](#running-it-without-nixos) |
+| `--spec-draft-n-max 2` for Qwen4, the engine's own ceiling of 4 for Qwen3.8 | `draftMax = 2` for both | 2 is what upstream measures; the variable draft costs ~10 % with Qwen4's Q8_0 head |
+| downloads the vision projector unless `SKIP_VISION=1` | `vision.enable = false` | 904 MB of weights for a path upstream has not measured; set it to take images |
+| refuses APUs | accepts `gfx1151`, and puts it in the default `hipArchs` | the fork's own ROCm CI runs that ISA, which is the only measurement of it upstream offers |
+| nothing about compute queues | `hipMaxHwQueues` comes to 5 on RDNA3 and RDNA4 | upstream's #13, #45 and #67 and AMD's MES defect: a ninth queue wedges the scheduler |
+| nothing about an APU's RAM | warns below 64 GiB on `gfx1151` | the card maps system RAM through the GTT instead of carrying VRAM |
+| `-ctkd q8_0 -ctvd q8_0` | one `draftCacheQuant` | upstream hardcodes the same value for both caches, so one option reaches both; set the two apart and the engine still takes them |
+| `GPU_MAX_HW_QUEUES`, `GGML_CUDA_MOE_ARENA_MARGIN_MB` | `hipMaxHwQueues`, `arenaMarginMb` | the module gives the engine's own switches an option each; both are null until set |
+
 ## Development
 
 ```console
@@ -340,7 +407,17 @@ $ nix build --impure -f tests/module.nix --no-link   # the module into a system 
 
 `tests/module.nix` evaluates the service into a bootable NixOS system, which is how to check the unit's
 dir, groups, limits and command line; realising it fetches the pinned weights. It takes `model` as an
-argument (`--argstr model qwen4`, ~39 GiB instead of ~91 GiB).
+argument (`--argstr model qwen4`, ~39 GiB instead of ~91 GiB), and the host's hardware as `ramGb`, `vramGb`,
+`gpu` and `avx2` - what `services.avalon.hardware` declares on a real system - so the checks can be seen to
+stop a system: `--arg ramGb 8` with `--argstr model qwen4` fails on the RAM assertion.
+
+`tests/hardware.nix` is the same without realising anything: eleven machines through the defaults
+`services.avalon.hardware` derives and the warnings it raises, and four the assertions it raises. Each case
+states what it expects, so it reports itself:
+
+```console
+$ nix eval --impure -f tests/hardware.nix ok        # true, or an error naming the case that moved
+```
 
 The engine builds with ROCm from nixpkgs (`rocmPackages.clang` and `rocmPackages.rocblas`); this tree
 pins nixpkgs-unstable, which ships ROCm 7.2.4 - a version upstream still measures, though it now
