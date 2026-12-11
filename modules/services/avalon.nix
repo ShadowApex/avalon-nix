@@ -10,8 +10,9 @@
 #   services.avalon.hipArchs = [ "gfx1151" ];   # the card's ISA, which the engine is compiled for
 #   services.avalon.launchBlocking = true;      # needed for correct output on that integrated RDNA3.5
 #   services.avalon.hipMaxHwQueues = 5;         # keeps the card idle: RDNA3/4 MES pegs it at 100% above 8 queues
-#   services.avalon.vision.enable = true;       # images as well as text, with the shared Flash-Next projector,
-#                                               # which encodes on the CPU unless vision.offload is set (Qwen3.8)
+#   services.avalon.draftVocab = "cjk";         # the tokens the MTP draft may propose; en-fr is the default
+#   services.avalon.vision.enable = true;       # images as well as text, with the projector of whichever model is
+#                                               # served, encoding on the CPU unless vision.offload is set
 #
 # Qwen3.8 is ~89 GiB of GGUF; Qwen4-35B-A3B is ~39 GiB, of which 20.5 GiB of experts and a 15.4 GiB
 # embedding table stay in RAM, so upstream measures that one with 64 GB. The engine keeps the experts that
@@ -47,34 +48,53 @@
 }:
 let
   cfg = config.services.avalon;
-  mmprojName = "mmproj-F16.gguf";
 
   # What upstream's install.sh hands the server per model: the package to open, the first shard, the draft head,
-  # the draft batch, and the environment. Qwen3.8 ships its expert ranking and its MTP head in the model's own
-  # repository; Qwen4's head is ggml-org's Q8_0 (its BF16 one aborts at load) and it ships no ranking at all.
+  # the draft batch, the projector, and the environment. Both models ship in Avalon's own repository, and both
+  # heads there are "shared": no embeddings and no LM head of their own, those two taken from the target at load
+  # (llama_model_share_mtp_io) and that head cut to the draft vocabulary. Qwen3.8 ships its expert ranking;
+  # Qwen4 ships none, and takes ggml-org's projector rather than Unsloth's.
   models = {
     "qwen3.8" = {
       package = pkgs.avalon-model;
       modelFile = "Qwen3.8-Flash-Next-Avalon-IQ3KS-00001-of-00033.gguf";
-      mtpFile = "mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf";
+      mtpFile = "mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-nohead.gguf";
       draftBatchSize = 256;
       env = { };
-      vision = true;
+      visionPackage = pkgs.avalon-mmproj;
+      visionFile = "mmproj-F16.gguf";
     };
     qwen4 = {
       package = pkgs.avalon-model-qwen4;
       modelFile = "Qwen4-35B-A3B-Avalon-IQ4K-00001-of-00003.gguf";
-      mtpFile = "mtp-Qwen4-35B-A3B-Q8_0.gguf";
+      mtpFile = "mtp-Qwen4-35B-A3B-shared-Q8_0.gguf";
       draftBatchSize = 1024;
       # the expert cache's floor, and what upstream measures with: Qwen4's experts are ~0.7 MiB down projections
       env = {
         GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB = "256";
       };
-      vision = false;
+      visionPackage = pkgs.avalon-mmproj-qwen4;
+      visionFile = "mmproj-Qwen4-35B-A3B-Q8_0.gguf";
     };
   };
   model = models.${cfg.model};
   hw = cfg.hardware;
+
+  # The draft's vocabulary, and the language-fix LoRA, as install.sh's launcher hands them: a list of token ids the
+  # engine cuts the draft head to at load, and --lora at strength 1 or --lora-scaled at any other strength.
+  draftVocabFlags = lib.optionals (cfg.draftVocab != "full") [
+    "--spec-draft-vocab"
+    "${cfg.package}/share/avalon/draft-vocab/${cfg.draftVocab}.bin"
+  ];
+  languageFixFlags =
+    let
+      lora = "${cfg.languageFix.package}/${cfg.languageFix.file}";
+      scaled = cfg.languageFix.strength != 1;
+    in
+    lib.optionals cfg.languageFix.enable [
+      (if scaled then "--lora-scaled" else "--lora")
+      (if scaled then "${lora}:${toString cfg.languageFix.strength}" else lora)
+    ];
 
   isIsa = isa: lib.strings.match "gfx[0-9a-f]+" isa != null;
   hipArchsText = "[ ${lib.concatStringsSep " " cfg.hipArchs} ]";
@@ -206,9 +226,10 @@ in
         (~39 GiB of files, 256 experts and a 15.4 GB per-layer embedding table, upstream measures it with 64 GB of
         RAM). The choice sets the defaults of {option}`services.avalon.modelPackage`,
         {option}`services.avalon.modelFile`, {option}`services.avalon.mtpFile` and
-        {option}`services.avalon.draftBatchSize`, and the environment of
-        {env}`GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB`; {option}`services.avalon.vision.enable` holds to `qwen3.8`,
-        for which the shared projector exists";
+        {option}`services.avalon.draftBatchSize`, the projector of {option}`services.avalon.vision.package` and
+        {option}`services.avalon.vision.file`, and the environment of
+        {env}`GGML_CUDA_MOE_CACHE_MIN_EXPERT_KB`. Both models take a draft head of their own in Avalon's own
+        repository now; {option}`services.avalon.languageFix` is the one option `qwen4` alone";
     };
 
     hardware = lib.mkOption {
@@ -330,7 +351,9 @@ in
       default = null;
       example = 5;
       description = "Compute hardware queues per device for the engine's ROCm runtime ({env}`GPU_MAX_HW_QUEUES`);
-        null leaves the engine's own cap of 7. RDNA3 and RDNA4 MES loses track of a process that holds 9
+        null leaves the engine's own cap, which is 7 on RDNA3 and RDNA4 and 5 on RDNA2 (since 2026-12-09 it reads
+        the GPUs off KFD's topology and caps itself there, an RX 6700 XT having reached 9 queues at a cap of 7 and
+        hung a runlist cycle). RDNA3 and RDNA4 MES loses track of a process that holds 9
         compute queues and then keeps the card at full utilization and max shader clock while it is idle,
         so those hosts want the process at 8 or fewer. The runtime gives the process this cap plus two on
         ROCm 7.2.4, which nixpkgs ships, so 5 there. The cap is not free: the HIP runtime runs transfers
@@ -424,6 +447,71 @@ in
         and the README carry the acceptance numbers behind that";
     };
 
+    draftVocab = lib.mkOption {
+      type = lib.types.enum [
+        "en-fr"
+        "cjk"
+        "latin"
+        "fr"
+        "cyrillic"
+        "arabic"
+        "en"
+        "full"
+      ];
+      default = "en-fr";
+      example = "cjk";
+      description = "The tokens the MTP draft may propose (--spec-draft-vocab): one of the lists the engine ships in
+        its own `share/avalon/draft-vocab`, or `full` for none of them. The draft's LM head is cut to the list at
+        load, which makes every draft step faster; a token outside the list is never drafted, so the list wants the
+        language of the answers. Strata's lists, as upstream's installer offers them: `en-fr` 69,948 tokens (English,
+        code and French), `cjk` 106,299, `latin` 62,102, `cyrillic` 58,963, `arabic` 49,318, `fr` 46,211, `en`
+        40,525. Strata measures 180 against 228 t/s for Russian on `cyrillic`, and 238 against 199 for Chinese on
+        `latin`; its installer picks the list by the machine's languages, which a service has none of, and falls back
+        to `en-fr`. An MTP draft only: with {option}`services.avalon.specType` on a plain n-gram the engine warns and
+        ignores this";
+    };
+
+    languageFix = lib.mkOption {
+      type = lib.types.submodule {
+        options = {
+          enable = lib.mkEnableOption "LPFchan's language-fix LoRA over the Qwen4 LM head";
+
+          package = lib.mkOption {
+            type = lib.types.package;
+            default = pkgs.avalon-langfix;
+            defaultText = lib.literalExpression "pkgs.avalon-langfix";
+            description = "The adapter: 17.7 MB on {env}`output.weight` alone, rank 37";
+          };
+
+          file = lib.mkOption {
+            type = lib.types.str;
+            default = "qwen4-35b-a3b-multilingual-fix.gguf";
+            description = "The adapter within {option}`services.avalon.languageFix.package`";
+          };
+
+          strength = lib.mkOption {
+            type = lib.types.number;
+            default = 1;
+            example = 0.5;
+            description = "How hard to apply it: 1 passes {option}`--lora`, any other value passes
+              {option}`--lora-scaled FILE:strength`, which is what upstream's {env}`AVALON_LANGFIX` does with a
+              strength in it";
+          };
+        };
+      };
+      default = { };
+      defaultText = lib.literalExpression "{ }";
+      example = {
+        enable = true;
+      };
+      description = "LPFchan's language-fix LoRA for Qwen4-35B-A3B, off by default as it is upstream
+        ({env}`AVALON_LANGFIX`). It works on the LM head alone against that model's drift into Han characters and
+        stray English when answering in other languages, upstream measuring 7 of 18 answers with Han characters
+        outside Japanese down to 1 of 18 for a perplexity +0.9 % on Strata's quality set and generation unchanged -
+        which is why neither leaves it on by default. install.sh downloads it beside the model, and Qwen4 is the
+        only model with one";
+    };
+
     cacheQuantK = lib.mkOption {
       type = lib.types.str;
       default = "q8_0";
@@ -461,18 +549,20 @@ in
       type = lib.types.bool;
       default = false;
       example = true;
-      description = "Accept images as well as text, by giving the server {option}`services.avalon.vision.package` with `-mm`. The engine builds llama.cpp's mtmd library either way, so this costs no rebuild - only the encoder file and the flag. It holds to {option}`services.avalon.model` = `qwen3.8`, the line the projector is measured with";
+      description = "Accept images as well as text, by giving the server {option}`services.avalon.vision.package` with `-mm`. The engine builds llama.cpp's mtmd library either way, so this costs no rebuild - only the encoder file and the flag. Either model works with the projector defaulting here: upstream measures Unsloth's F16 file on Qwen3.8 and ggml-org's Q8_0 one on Qwen4 (its docs/vision.md), and neither Avalon quant carries a projector of its own";
     };
 
     vision.package = lib.mkOption {
       type = lib.types.package;
-      default = pkgs.avalon-mmproj;
-      description = "The multimodal projector: the vision tower the Qwen3.8-Flash-Next line shares, 904 MB. It comes from Unsloth's quantization, the file upstream's installer downloads and its launcher loads, since Avalon publishes no projector";
+      default = model.visionPackage;
+      defaultText = lib.literalMD "`pkgs.avalon-mmproj` for `qwen3.8`, `pkgs.avalon-mmproj-qwen4` for `qwen4`";
+      description = "The multimodal projector: the vision tower and its projection into the model's embedding length, which neither Avalon quant publishes. `qwen3.8` takes Unsloth's `mmproj-F16.gguf`, 904 MB, shared by the whole Flash-Next line; `qwen4` takes ggml-org's `mmproj-Qwen4-35B-A3B-Q8_0.gguf`, 614 MB";
     };
 
     vision.file = lib.mkOption {
       type = lib.types.str;
-      default = mmprojName;
+      default = model.visionFile;
+      defaultText = lib.literalMD "the projector file of {option}`services.avalon.model`";
       description = "The projector within {option}`services.avalon.vision.package`";
     };
 
@@ -480,7 +570,7 @@ in
       type = lib.types.nullOr lib.types.int;
       default = null;
       example = 576;
-      description = "Image tokens per picture (--image-max-tokens); the file decides when null. The encoder works at 768x768 with 16-pixel patches and a 2x2 merge, so a full-resolution picture is 576 tokens";
+      description = "Image tokens per picture (--image-max-tokens); the file decides when null. The projector of `qwen3.8` works at 768x768 with 16-pixel patches and a 2x2 merge, so a full-resolution picture is 576 tokens there";
     };
 
     vision.minTokens = lib.mkOption {
@@ -494,7 +584,7 @@ in
       type = lib.types.bool;
       default = false;
       example = true;
-      description = "Encode on the card rather than the CPU (left false, the unit passes `--no-mmproj-offload`, as upstream's launcher does). The tower wants ~0.9 GiB of VRAM, which upstream leaves with the expert cache: a picture then costs a few seconds of CPU before its prompt, and a card with VRAM to spare can take the tower instead";
+      description = "Encode on the card rather than the CPU (left false, the unit passes `--no-mmproj-offload`, as upstream's launcher does). The tower wants ~0.9 GiB of VRAM, 0.6 GiB for `qwen4`'s Q8_0 file, which upstream leaves with the expert cache: a picture then costs a few seconds of CPU before its prompt, and a card with VRAM to spare can take the tower instead";
     };
 
     host = lib.mkOption {
@@ -585,10 +675,10 @@ in
         message = "services.avalon.stateDir must be /var/lib/${cfg.user}, which StateDirectory creates";
       }
       {
-        assertion = !cfg.vision.enable || model.vision;
+        assertion = !cfg.languageFix.enable || cfg.model == "qwen4";
         message = ''
-          services.avalon.vision.enable needs services.avalon.model = "qwen3.8": Avalon publishes no projector for
-          Qwen4-35B-A3B, and upstream has not tried one with it (its install.sh downloads none for that model)
+          services.avalon.languageFix.enable needs services.avalon.model = "qwen4": LPFchan's adapter is written
+          against that model's LM head, and upstream downloads none for Qwen3.8-Flash-Next
         '';
       }
     ]
@@ -659,6 +749,7 @@ in
             "--port"
             (toString cfg.port)
           ]
+          ++ draftVocabFlags
           ++ lib.optionals cfg.vision.enable (
             [
               "-mm"
@@ -676,6 +767,7 @@ in
               "--no-mmproj-offload"
             ]
           )
+          ++ languageFixFlags
           ++ cfg.extraArgs
         );
         # cfg.env wins, so the workaround can be overridden by hand.

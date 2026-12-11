@@ -1,9 +1,10 @@
 # Qwen4-35B-A3B's model payload: the three IQ4_K shards - the third one is the per-layer n-gram embedding table
-# (PLE) in Q5_1 - and the license, with ggml-org's draft head linked into MTP/. Avalon ships no expert ranking for
-# this model and no vision projector (upstream's install.sh downloads neither: its mmproj is untried with Avalon),
-# so there is nothing else to pin here.
+# (PLE) in Q5_1 - and the license, with the shared draft head linked into MTP/ from the same repository. Avalon
+# ships no expert ranking for this model, so there is nothing else here beyond ggml-org's projector.
 #
-# Pass mtpPackage (pkgs.avalon-mtp-qwen4) to get the MTP/ directory the service passes to -md.
+# Pass mtpPackage (pkgs.avalon-mtp-qwen4) to get the MTP/ directory the service passes to -md, and
+# mmprojPackage (pkgs.avalon-mmproj-qwen4) to get vision/ holding the image encoder; the overlay leaves the
+# projector out so the text-only build stays 39 GiB, and the service takes it on its own.
 #
 # Apache 2.0, as the base model Qwen/Qwen4-35B-A3B: unlike avalon-model, this one is free and needs no allowUnfree.
 #
@@ -16,12 +17,14 @@
   stdenvNoCC,
   fetchurl,
   mtpPackage ? null,
+  mmprojPackage ? null,
 }:
 
 let
-  revision = "3746551252c0f25284614cb1c70945dd06e45ace"; # HF main, 2026-12-05
+  revision = "60ea254ef35e4ef918cbcec35a08240c65facf30"; # HF main, 2026-12-09; the shards are those of 2026-12-05
   baseUrl = "https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF/resolve/${revision}";
-  mtpName = "mtp-Qwen4-35B-A3B-Q8_0.gguf";
+  mtpName = "mtp-Qwen4-35B-A3B-shared-Q8_0.gguf";
+  mmprojName = "mmproj-Qwen4-35B-A3B-Q8_0.gguf";
 
   files = [
     {
@@ -68,6 +71,10 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     ++ lib.optionals (mtpPackage != null) [
       "mkdir -p $out/MTP"
       "ln -s ${mtpPackage}/${mtpName} $out/MTP/"
+    ]
+    ++ lib.optionals (mmprojPackage != null) [
+      "mkdir -p $out/vision"
+      "ln -s ${mmprojPackage}/${mmprojName} $out/vision/"
     ]
   )
   + "\nrunHook postInstall\n";

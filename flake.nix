@@ -22,6 +22,8 @@
           avalon-mtp
           avalon-mtp-qwen4
           avalon-mmproj
+          avalon-mmproj-qwen4
+          avalon-langfix
           avalon-model
           avalon-model-qwen4
           ;

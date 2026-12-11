@@ -21,7 +21,7 @@
 }:
 
 let
-  revision = "372fe3a4e572c5ba75a90e579de0695633d083a8"; # HF main, 2026-10-23
+  revision = "b0dce3e5f9a6c9f4289a679d63359348d68f5181"; # HF main, 2026-12-08; the shards are those of 2026-10-23
   mmprojName = "mmproj-F16.gguf";
   baseUrl = "https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF/resolve/${revision}";
 
@@ -193,7 +193,7 @@ stdenvNoCC.mkDerivation (finalAttrs: {
     lib.zipListsWith (f: path: "ln -s ${path} $out/${f.name}") files finalAttrs.srcs
     ++ lib.optionals (mtpPackage != null) [
       "mkdir -p $out/MTP"
-      "ln -s ${mtpPackage}/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-FR65k.gguf $out/MTP/"
+      "ln -s ${mtpPackage}/mtp-Qwen3.8-Flash-Next-shared-IQ3K-IQ4NL-nohead.gguf $out/MTP/"
     ]
     ++ lib.optionals (mmprojPackage != null) [
       "mkdir -p $out/vision"

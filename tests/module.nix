@@ -3,8 +3,9 @@
 #   nix build --impure -f tests/module.nix --no-link --print-out-paths
 #   nix build --impure -f tests/module.nix --argstr model qwen4 --no-link --print-out-paths
 #
-# Realising the toplevel fetches the pinned weights - ~91 GiB for qwen3.8, plus the 904 MB image encoder this test
-# turns on, ~39 GiB for qwen4 - and starts nothing. To look at the command line without fetching anything:
+# Realising the toplevel fetches the pinned weights - ~91 GiB for qwen3.8, ~39 GiB for qwen4 - and starts nothing.
+# This test turns on the two opt-in downloads too: the image encoder (904 MB for qwen3.8, 614 MB for qwen4) and, for
+# qwen4, LPFchan's language-fix LoRA (17.7 MB). To look at the command line without fetching anything:
 #
 #   nix eval --impure --expr '(import ./tests/module.nix { model = "qwen4"; })'   # the toplevel, without realising it
 #   nix eval --impure -f tests/module.nix --argstr model qwen4                    # ditto, the path alone
@@ -57,7 +58,8 @@ in
         };
         hipArchs = [ "gfx1151" ];
         launchBlocking = true;
-        vision.enable = model == "qwen3.8"; # no projector exists for qwen4
+        vision.enable = true; # each model takes the projector of its own line
+        languageFix.enable = model == "qwen4"; # upstream ships an adapter for Qwen4 alone
         openFirewall = true;
         hipMaxHwQueues = 5;
         specType = "ngram-simple,draft-mtp";
